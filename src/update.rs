@@ -2,12 +2,12 @@ use super::*;
 
 pub unsafe fn action(h: HWND, id: usize) {
     let url = match id {
-        143 => "https://github.com/CooperLawGit/DeskBox/releases/latest",
+        143 => "https://github.com/CooperLawGit/DeskQube/releases/latest",
         144 if cfg!(target_arch = "x86") => {
-            "https://github.com/CooperLawGit/DeskBox/releases/latest/download/DeskBox-x32.exe"
+            "https://github.com/CooperLawGit/DeskQube/releases/latest/download/DeskQube-x32.exe"
         }
-        144 => "https://github.com/CooperLawGit/DeskBox/releases/latest/download/DeskBox-x64.exe",
-        145 => "https://github.com/CooperLawGit/DeskBox/releases",
+        144 => "https://github.com/CooperLawGit/DeskQube/releases/latest/download/DeskQube-x64.exe",
+        145 => "https://github.com/CooperLawGit/DeskQube/releases",
         _ => return,
     };
     if ShellExecuteW(

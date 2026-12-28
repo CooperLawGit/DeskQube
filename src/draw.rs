@@ -48,6 +48,33 @@ struct Stroke {
     text: String,
     at: Instant,
 }
+
+#[test]
+fn privacy_export_is_opaque() {
+    unsafe {
+        let a = Bitmap::from_pixels(32, &[0x00ff00; 1024]).unwrap();
+        let b = Bitmap::from_pixels(32, &[0xff00ff; 1024]).unwrap();
+        let brush = privacy_brush(&TONES[0].1);
+        let stroke = Stroke {
+            kind: 6,
+            color: 0,
+            width: 2,
+            points: vec![(4, 4), (20, 20)],
+            text: String::new(),
+            at: Instant::now(),
+        };
+        assert!(stroke.cover(a.dc, brush) && stroke.cover(b.dc, brush));
+        DeleteObject(brush);
+        let a = a.pixels().unwrap();
+        let b = b.pixels().unwrap();
+        assert_ne!(a[0], b[0]);
+        for y in 4..=20 {
+            for x in 4..=20 {
+                assert_eq!(a[y * 32 + x], b[y * 32 + x]);
+            }
+        }
+    }
+}
 pub struct Canvas {
     pub h: HWND,
     pub base: Option<Bitmap>,
@@ -62,7 +89,29 @@ pub struct Canvas {
     pub drawing: bool,
     pub region: Option<Area>,
 }
+#[test]
+fn prompt_preview_retains_edit_text() {
+    unsafe {
+        let mut buf = [0u16; 512];
+        let h = CreateDialogParamW(
+            GetModuleHandleW(null()),
+            6 as _,
+            null_mut(),
+            Some(prompt),
+            buf.as_mut_ptr() as isize,
+        );
+        assert!(!h.is_null());
+        SetDlgItemTextW(h, 10, w!("截图标注"));
+        render::preview(h, "prompt");
+        assert_eq!(GetDlgItemTextW(h, 10, buf.as_mut_ptr(), 512), 4);
+        assert_eq!(String::from_utf16_lossy(&buf[..4]), "截图标注");
+        DestroyWindow(h);
+    }
+}
 unsafe extern "system" fn prompt(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    if let Some(result) = panel::utility(h, m, w, l) {
+        return result;
+    }
     if m == WM_INITDIALOG {
         SetWindowLongPtrW(h, GWLP_USERDATA, l as _);
         return 1;
@@ -75,14 +124,6 @@ unsafe extern "system" fn prompt(h: HWND, m: u32, w: usize, l: isize) -> isize {
         return 1;
     }
     0
-}
-pub fn tool_key(key: u16) -> Option<u32> {
-    match key {
-        VK_1..=VK_8 => Some([2, 3, 4, 14, 1, 6, 5, 7][(key - VK_1) as usize]),
-        VK_C => Some(8),
-        VK_B => Some(9),
-        _ => None,
-    }
 }
 impl Canvas {
     pub unsafe fn new(base: Option<Bitmap>, area: Area) -> Option<Self> {
@@ -224,50 +265,25 @@ impl Canvas {
     }
     unsafe fn menu(&self) -> u32 {
         let menu = CreatePopupMenu();
-        for (id, name) in [
-            (2, "矩形\t1"),
-            (3, "圆形\t2"),
-            (4, "箭头\t3"),
-            (14, "直线\t4"),
-            (1, "画笔\t5"),
-            (6, "隐私马赛克\t6"),
-            (5, "文字\t7"),
-            (7, "编号\t8"),
-        ] {
+        for (_, _, cmd, _) in keys::ALL {
+            let keys::Cmd::Shot(Action::Tool(id)) = cmd else {
+                continue;
+            };
             if id == 6 && self.base.is_none() {
                 continue;
             }
-            item(menu, id, name, self.kind == id);
+            if id == 8 {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            item(menu, id, &keys::menu(cmd), self.kind == id);
         }
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        for (id, s) in [
-            (
-                8,
-                if self.kind == 6 {
-                    "切换马赛克配色\tC"
-                } else {
-                    "切换颜色\tC"
-                },
-            ),
-            (9, "切换粗细\tB"),
-            (10, "撤销  Ctrl+Z"),
-            (11, "清空"),
-        ] {
-            item(menu, id, s, false)
-        }
+        item(menu, 11, "清空", false);
         if self.base.is_none() {
-            item(menu, 12, "3 秒渐隐", self.fade)
+            item(menu, 12, "3 秒渐隐", self.fade);
+            item(menu, 13, "退出画笔\tEsc", false);
+        } else {
+            item(menu, 13, &keys::menu(keys::Cmd::Shot(Action::Pin)), false);
         }
-        item(
-            menu,
-            13,
-            if self.base.is_some() {
-                "生成贴片  Enter"
-            } else {
-                "退出画笔  Esc"
-            },
-            false,
-        );
         let (x, y) = cursor();
         let id = TrackPopupMenu(menu, TPM_RETURNCMD, x, y, 0, self.h, null());
         DestroyMenu(menu);
@@ -278,16 +294,12 @@ impl Canvas {
         let p = (p.0 - a.0, p.1 - a.1);
         let cmd = match m {
             WM_RBUTTONUP => self.menu(),
-            WM_KEYDOWN if w == VK_RETURN as usize => 13,
-            WM_KEYDOWN if w == VK_BACK as usize => 10,
-            WM_KEYDOWN if w == VK_Z as usize && GetKeyState(VK_CONTROL as i32) < 0 => 10,
-            WM_KEYDOWN if !self.drawing && GetKeyState(VK_CONTROL as i32) >= 0 => {
-                match tool_key(w as u16) {
-                    Some(6) if self.base.is_none() => return false,
-                    Some(id) => id,
-                    None => return false,
-                }
-            }
+            WM_KEYDOWN if !self.drawing => match keys::command(keys::Scope::Capture, w as u16) {
+                Some(keys::Cmd::Shot(Action::Pin)) if self.base.is_some() => 13,
+                Some(keys::Cmd::Shot(Action::Tool(6))) if self.base.is_none() => return false,
+                Some(keys::Cmd::Shot(Action::Tool(id))) => id,
+                _ => return false,
+            },
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let mut text = String::new();
                 if self.kind == 5 {

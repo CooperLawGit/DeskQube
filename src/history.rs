@@ -1,9 +1,48 @@
 use super::*;
 use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
 #[derive(PartialEq)]
 enum Clip {
     Text(String),
     Image(i32, Vec<u32>),
+}
+
+#[test]
+fn clipboard_dialog_renders_filtered_items() {
+    unsafe {
+        let mut clips = History::default();
+        clips.items.push((true, Clip::Text("英雄配置".into())));
+        clips.items.push((false, Clip::Text("其他文字".into())));
+        let h = CreateDialogParamW(
+            GetModuleHandleW(null()),
+            4 as _,
+            null_mut(),
+            Some(dialog),
+            &mut clips as *mut History as isize,
+        );
+        assert!(!h.is_null());
+        let list = GetDlgItem(h, 11);
+        assert_ne!(
+            GetWindowLongW(list, GWL_STYLE) as i32 & LBS_OWNERDRAWFIXED,
+            0
+        );
+        assert_eq!(SendMessageW(list, LB_GETCOUNT, 0, 0), 2);
+        SetDlgItemTextW(h, 10, w!("其他"));
+        assert_eq!(SendMessageW(list, LB_GETCOUNT, 0, 0), 1);
+        assert_eq!(SendMessageW(list, LB_GETITEMDATA, 0, 0), 1);
+        let mut cfg = Settings::default();
+        cfg.0["LocalKeys"]["HistoryFix"] = VK_F8.into();
+        keys::apply(&cfg);
+        SendMessageW(list, WM_KEYDOWN, VK_F8 as usize, 0);
+        assert!(clips.items[1].0);
+        SendMessageW(list, WM_KEYDOWN, VK_F8 as usize, 1 << 30);
+        assert!(clips.items[1].0);
+        keys::apply(&Settings::default());
+        SendMessageW(list, WM_KEYDOWN, VK_F8 as usize, 0);
+        assert!(clips.items[1].0);
+        render::preview(h, "history-window");
+        DestroyWindow(h);
+    }
 }
 impl Clip {
     fn bytes(&self) -> usize {
@@ -189,11 +228,70 @@ unsafe fn read(c: &Settings) -> Option<Clip> {
     }
     None
 }
+unsafe extern "system" fn history_key(
+    c: HWND,
+    m: u32,
+    w: usize,
+    l: isize,
+    id: usize,
+    _: usize,
+) -> isize {
+    if m == WM_NCDESTROY {
+        RemoveWindowSubclass(c, Some(history_key), id);
+    } else if m == WM_GETDLGCODE
+        && w == VK_RETURN as usize
+        && keys::command(keys::Scope::History, VK_RETURN).is_some()
+    {
+        return DLGC_WANTALLKEYS as isize;
+    } else if matches!(m, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        let h = GetParent(c);
+        let command = match keys::command(keys::Scope::History, w as u16) {
+            Some(keys::Cmd::History(10)) => {
+                SetFocus(GetDlgItem(h, 10));
+                SendDlgItemMessageW(h, 10, EM_SETSEL, 0, -1);
+                return 0;
+            }
+            Some(keys::Cmd::History(id)) => id,
+            Some(keys::Cmd::Shot(Action::Pin)) => 14,
+            Some(keys::Cmd::Shot(Action::Copy)) => {
+                if GetDlgCtrlID(c) == 10 {
+                    let range = SendMessageW(c, EM_GETSEL, 0, 0);
+                    if range as u16 != (range >> 16) as u16 {
+                        SendMessageW(c, WM_COPY, 0, 0);
+                        return 0;
+                    }
+                }
+                15
+            }
+            _ => return DefSubclassProc(c, m, w, l),
+        };
+        if l & (1 << 30) == 0 {
+            SendMessageW(h, WM_COMMAND, command as usize, 0);
+        }
+        return 0;
+    }
+    DefSubclassProc(c, m, w, l)
+}
 unsafe extern "system" fn dialog(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    if let Some(result) = panel::utility(h, m, w, l) {
+        return result;
+    }
     if m == WM_INITDIALOG {
         SetWindowLongPtrW(h, GWLP_USERDATA, l as _);
+        for id in [10, 11, 12, 13, 14, 15, IDOK, IDCANCEL] {
+            SetWindowSubclass(GetDlgItem(h, id), Some(history_key), 1, 0);
+        }
+        SendDlgItemMessageW(
+            h,
+            11,
+            LB_SETITEMHEIGHT,
+            0,
+            (GetDpiForWindow(h) * 32 / 96) as isize,
+        );
         (*(l as *const History)).refresh(h);
-        SetForegroundWindow(h);
+        if !GetWindow(h, GW_OWNER).is_null() {
+            SetForegroundWindow(h);
+        }
         return 1;
     }
     if m != WM_COMMAND {
@@ -217,7 +315,7 @@ unsafe extern "system" fn dialog(h: HWND, m: u32, w: usize, l: isize) -> isize {
         if MessageBoxW(
             h,
             w!("确定清空全部剪贴板历史，包括固定项？"),
-            w!("DeskBox"),
+            w!("DeskQube"),
             MB_YESNO | MB_DEFBUTTON2,
         ) != IDYES
         {

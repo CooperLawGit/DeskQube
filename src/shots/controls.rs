@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Copy,
     Save,
@@ -11,23 +11,23 @@ pub enum Action {
 }
 use Action::*;
 
-const BUTTONS: &[(Action, &str, &str)] = &[
-    (Tool(8), "", "切换颜色  C"),
-    (Tool(9), "\u{e8fd}", "切换粗细  B"),
-    (Tool(2), "", "矩形  1"),
-    (Tool(3), "", "椭圆  2"),
-    (Tool(4), "", "箭头  3"),
-    (Tool(14), "", "直线  4"),
-    (Tool(1), "\u{e70f}", "画笔  5"),
-    (Tool(6), "\u{e80a}", "隐私马赛克  6"),
-    (Tool(5), "\u{e8d2}", "文字  7"),
-    (Tool(7), "", "编号  8"),
-    (Tool(10), "\u{e7a7}", "撤销  Ctrl+Z"),
-    (Pin, "\u{e718}", "贴到屏幕  Ctrl+T"),
-    (Ocr, "", "提取文字  O"),
-    (Save, "\u{e896}", "保存  Ctrl+S"),
-    (Cancel, "\u{e711}", "取消  Esc"),
-    (Copy, "\u{e73e}", "复制  Ctrl+C"),
+const BUTTONS: &[(Action, &str)] = &[
+    (Tool(8), ""),
+    (Tool(9), "\u{e8fd}"),
+    (Tool(2), ""),
+    (Tool(3), ""),
+    (Tool(4), ""),
+    (Tool(14), ""),
+    (Tool(1), "\u{e70f}"),
+    (Tool(6), "\u{e80a}"),
+    (Tool(5), "\u{e8d2}"),
+    (Tool(7), ""),
+    (Tool(10), "\u{e7a7}"),
+    (Pin, "\u{e718}"),
+    (Ocr, ""),
+    (Save, "\u{e896}"),
+    (Cancel, "\u{e711}"),
+    (Copy, "\u{e73e}"),
 ];
 fn box_at(x: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT {
@@ -37,19 +37,18 @@ fn box_at(x: i32, y: i32, w: i32, h: i32) -> RECT {
         bottom: y + h,
     }
 }
-unsafe fn caption(dc: HDC, mut r: RECT, s: &str, color: u32) {
+unsafe fn caption(dc: HDC, r: RECT, s: &str, color: u32) {
     SetTextColor(dc, color);
-    DrawTextW(
+    render::text(
         dc,
-        wide(s).as_ptr(),
-        -1,
-        &mut r,
+        s,
+        r,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
 }
 impl Overlay {
-    fn buttons(&self) -> impl Iterator<Item = &'static (Action, &'static str, &'static str)> + '_ {
-        BUTTONS.iter().filter(|(cmd, _, _)| match cmd {
+    fn buttons(&self) -> impl Iterator<Item = &'static (Action, &'static str)> + '_ {
+        BUTTONS.iter().filter(|(cmd, _)| match cmd {
             Tool(_) => self.toolbar.tools.contains(&EDIT),
             Ocr => self.toolbar.tools.contains(&OCR),
             _ => true,
@@ -59,7 +58,7 @@ impl Overlay {
         let Area(x, y, w, h) = self.target.unwrap();
         let Area(l, t, mw, mh) = self.monitor;
         let count = self.buttons().count() as i32;
-        let unit = self.toolbar.unit.min((mw - 16) / count).max(1);
+        let unit = self.toolbar.px(42).min((mw - 16) / count).max(1);
         let width = unit * count;
         let left = (x + w - width).clamp(l + 8, (l + mw - width - 8).max(l + 8));
         let top = if y + h + unit + 14 <= t + mh {
@@ -104,7 +103,7 @@ impl Overlay {
     pub unsafe fn output(&self) -> Option<Bitmap> {
         let Area(x, y, w, h) = self.target?;
         let b = self
-            .screen
+            .screen()
             .part(Area(x - self.bounds.0, y - self.bounds.1, w, h))?;
         if self
             .editor
@@ -148,52 +147,38 @@ impl Overlay {
             0,
         );
     }
-    pub unsafe fn shortcut(&mut self, key: u16) -> Option<Action> {
-        if (self.start.is_some() || self.editor.as_ref().is_some_and(|c| c.drawing))
-            && (!matches!(key, VK_W | VK_A | VK_S | VK_D) || GetKeyState(VK_CONTROL as i32) < 0)
-        {
-            return None;
-        }
-        if GetKeyState(VK_CONTROL as i32) < 0 {
-            if !matches!(self.mode(), None | Some(EDIT)) {
-                return None;
+    pub unsafe fn shortcut(&mut self, key: u32, repeat: bool) -> Option<Action> {
+        use keys::Cmd;
+        let busy = self.start.is_some() || self.editor.as_ref().is_some_and(|c| c.drawing);
+        let crop = matches!(self.mode(), None | Some(EDIT));
+        match self.toolbar.local.find(keys::Scope::Capture, key) {
+            Some(Cmd::Pointer(dx, dy)) => {
+                let (x, y) = self.pointer;
+                SetCursorPos(x + dx, y + dy);
             }
-            return match key {
-                VK_C => Some(Copy),
-                VK_T => Some(Pin),
-                VK_S => Some(Save),
-                VK_Z if self.locked() => Some(Tool(10)),
-                _ => None,
-            };
-        }
-        if self.locked() {
-            if key == VK_O && self.toolbar.tools.contains(&OCR) {
-                return Some(Ocr);
-            }
-            if self.toolbar.tools.contains(&EDIT) {
-                if let Some(id) = draw::tool_key(key) {
-                    return Some(Tool(id));
+            Some(Cmd::Lens) if !repeat => self.toggle_lens(),
+            Some(Cmd::Cycle) if !repeat && !self.locked() && !busy => self.cycle(),
+            Some(Cmd::Shot(action)) if !repeat && !busy && crop => {
+                if !matches!(action, Tool(_))
+                    || (self.locked() && self.toolbar.tools.contains(&EDIT))
+                {
+                    return Some(action);
                 }
             }
-        }
-        if key == VK_RETURN && matches!(self.mode(), None | Some(EDIT)) {
-            return Some(Pin);
-        }
-        let (dx, dy) = match key {
-            VK_W | VK_UP => (0, -1),
-            VK_S | VK_DOWN => (0, 1),
-            VK_A | VK_LEFT => (-1, 0),
-            VK_D | VK_RIGHT => (1, 0),
-            _ => return None,
-        };
-        if matches!(key, VK_W | VK_A | VK_S | VK_D) {
-            let (x, y) = self.pointer;
-            SetCursorPos(x + dx, y + dy);
-        } else if self.target.is_some() && matches!(self.mode(), None | Some(EDIT)) {
-            if !self.locked() {
-                self.lock();
+            None if !busy && crop && self.target.is_some() => {
+                let (dx, dy) = match u16::try_from(key).ok()? {
+                    VK_UP => (0, -1),
+                    VK_DOWN => (0, 1),
+                    VK_LEFT => (-1, 0),
+                    VK_RIGHT => (1, 0),
+                    _ => return None,
+                };
+                if !self.locked() {
+                    self.lock();
+                }
+                self.nudge(dx, dy);
             }
-            self.nudge(dx, dy);
+            _ => (),
         }
         None
     }
@@ -283,7 +268,7 @@ impl Overlay {
         }
     }
     fn tip_rect(&self, left: i32, x: i32, y: i32, width: i32, u: i32) -> RECT {
-        let tw = (4 * u).min(width);
+        let tw = (6 * u).min(width);
         let tx = (left + u / 2 - tw / 2).clamp(x, x + width - tw);
         let ty = if y + 2 * u <= self.monitor.1 + self.monitor.3 - self.bounds.1 {
             y + u + 3
@@ -318,10 +303,20 @@ impl Overlay {
             .get_or_init(|| panel::font(self.h, 17, 400, true));
         let old = SelectObject(dc, font);
         let mut tip = None;
-        for (i, &(cmd, glyph, text)) in self.buttons().enumerate() {
+        for (i, &(cmd, glyph)) in self.buttons().enumerate() {
             let left = x + i as i32 * u;
             if hover == Some(cmd) && !c.drawing {
-                tip = Some((left, if cmd == Tool(8) { c.color_hint() } else { text }));
+                let text = match cmd {
+                    Ocr => self.toolbar.ocr_hint.clone(),
+                    Cancel => "取消  Esc".into(),
+                    Tool(8) if c.kind == 6 => format!(
+                        "{}  {}",
+                        c.color_hint(),
+                        self.toolbar.local.label(keys::Cmd::Shot(cmd), "  ")
+                    ),
+                    _ => self.toolbar.local.label(keys::Cmd::Shot(cmd), "  "),
+                };
+                tip = Some((left, text));
             }
             if RectVisible(dc, &box_at(left, y, u, u)) == 0 {
                 continue;
@@ -385,84 +380,120 @@ impl Overlay {
         if let Some((left, text)) = tip {
             let r = self.tip_rect(left, x, y, width, u);
             panel::block(dc, r, PANEL, 0x464341, 10);
-            caption(dc, r, text, 0xffffff);
+            caption(dc, r, &text, 0xffffff);
         }
         RestoreDC(dc, state);
     }
-    pub(super) unsafe fn paint_help(&self, dc: HDC) {
-        let Area(l, t, w, h) = self.monitor;
-        let row = self.toolbar.unit * 2 / 3;
-        let width = row * 11;
-        let modes = !self.toolbar.tools.is_empty();
-        let edit = self.toolbar.tools.contains(&EDIT);
-        let height = row * (7 + i32::from(modes) + i32::from(edit)) + 16;
-        if w < width + 32 || h < height + 2 * self.toolbar.height() + 64 {
-            return;
-        }
-        let x = l + 16 - self.bounds.0;
-        let y = t + h
-            - height
-            - 16
-            - self.bounds.1
-            - if self.toolbar.bottom {
-                self.toolbar.height() + 8
-            } else {
-                0
-            };
-        let r = box_at(x, y, width, height);
-        if RectVisible(dc, &r) == 0 {
-            return;
-        }
-        panel::block(dc, r, 0x33302e, 0x504d4b, 18);
-        let font = *self
+    pub(super) fn hints(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let normal = self.mode().is_none();
+        let crop = normal || self.mode() == Some(EDIT);
+        let [pointer, lens, copy, save, pin, cycle] = self
             .toolbar
-            .help_font
-            .get_or_init(|| panel::font(self.h, 14, 500, false));
-        let old = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT as i32);
-        for (i, (keys, text)) in [
-            ("W A S D", "移动鼠标指针"),
-            ("↑ ↓ ← →", "移动选择区域"),
-            ("Alt", "显示 / 隐藏放大镜"),
-            (self.toolbar.key.0, "按住再松手，打开工具栏"),
-            ("Ctrl + C", "复制"),
-            ("Ctrl + S", "保存"),
-            ("Ctrl + T", "贴到屏幕"),
+            .help
+            .each_ref()
+            .map(|(label, key)| (*label, key.as_str()));
+        [
+            Some(pointer),
+            crop.then_some(("微调选区", "← ↑ ↓ →")),
+            Some(lens),
+            normal.then_some(("按住打开工具栏", self.toolbar.key.0)),
+            crop.then_some(copy),
+            crop.then_some(save),
+            crop.then_some(pin),
+            (crop && self.toolbar.tools.contains(&EDIT))
+                .then_some(("正方形、圆、直线", "Shift+拖动")),
+            (!self.toolbar.tools.is_empty()).then_some(cycle),
         ]
         .into_iter()
-        .chain(edit.then_some(("Shift + 拖动", "正方形 / 圆 / 直线")))
-        .chain(modes.then_some(("Tab", "按下 Tab 切换截图模式")))
-        .enumerate()
-        {
-            let y = y + 8 + i as i32 * row;
-            let mut right = x + row * 4;
-            for key in keys.split_whitespace().rev() {
-                if key == "+" {
-                    caption(dc, box_at(right - row / 2, y, row / 2, row), key, 0xb0aead);
-                    right -= row / 2 + 3;
-                    continue;
-                }
-                let size = if key == "Space" {
-                    row * 2
-                } else if key.len() > 1 && key.is_ascii() || key == "拖动" {
-                    row * 3 / 2
+        .flatten()
+        .filter(|(_, key)| !key.is_empty())
+        .chain(
+            self.toolbar
+                .names()
+                .zip(self.toolbar.shortcuts.iter().map(String::as_str))
+                .take(if self.monitor.3 >= self.toolbar.px(380) {
+                    self.toolbar.mode_count()
                 } else {
-                    row - 5
-                };
-                let r = box_at(right - size, y + 3, size, row - 6);
-                panel::block(dc, r, 0x393634, 0x898685, 8);
-                caption(dc, r, key, 0xffffff);
-                right -= size + 3;
-            }
-            let mut r = box_at(x + row * 4 + 9, y, width - row * 4 - 12, row);
-            DrawTextW(
-                dc,
-                wide(text).as_ptr(),
-                -1,
-                &mut r,
-                DT_VCENTER | DT_SINGLELINE,
-            );
+                    0
+                }),
+        )
+    }
+
+    pub(super) fn help_rect(&self) -> Option<RECT> {
+        if self.start.is_some() || self.locked() {
+            return None;
         }
-        SelectObject(dc, old);
+        let slot = self.toolbar.hit(self.monitor, self.pointer)?;
+        let Area(l, _, w, h) = self.monitor;
+        let Area(bx, by, bw, bh) = self.toolbar.area(self.monitor);
+        let row = self.toolbar.px(20);
+        let (x, width, height) = if slot < self.toolbar.mode_count() {
+            let n = self.toolbar.shortcuts[slot].chars().count() as i32;
+            let width = (row * 3).max(row + n * row * 2 / 5);
+            let center = bx + (2 * slot as i32 + 1) * self.toolbar.step(w);
+            (center - width / 2, width, row * 7 / 5)
+        } else if slot == self.toolbar.mode_count() {
+            let (count, longest) = self.hints().fold((0, 0), |(n, max), (_, key)| {
+                (n + 1, max.max(key.chars().count() as i32))
+            });
+            let width = row * 10 + (longest - 11).max(0) * row * 2 / 5;
+            (bx + bw - width, width, row * count + 12)
+        } else {
+            return None;
+        };
+        if w < width + 16 || h < height + bh + self.toolbar.px(20) {
+            return None;
+        }
+        let x = x.clamp(l + 8, l + w - width - 8);
+        let y = if self.toolbar.bottom {
+            by - height - 5
+        } else {
+            by + bh + 5
+        };
+        Some(box_at(x - self.bounds.0, y - self.bounds.1, width, height))
+    }
+
+    pub(super) unsafe fn paint_help(&self, dc: HDC) {
+        let Some(r) = self.help_rect() else { return };
+        let row = self.toolbar.px(20);
+        render::batch(dc, r, None, || {
+            panel::block_alpha(dc, r, 0x241c15, 0x241c15, 12, 228);
+            let font = *self
+                .toolbar
+                .help_font
+                .get_or_init(|| panel::font(self.h, 13, 500, false));
+            let key_font = *self
+                .toolbar
+                .key_font
+                .get_or_init(|| panel::font(self.h, 12, 400, false));
+            let old = SelectObject(dc, font);
+            SetBkMode(dc, TRANSPARENT as i32);
+            if let Some(slot) = self
+                .toolbar
+                .hit(self.monitor, self.pointer)
+                .filter(|&i| i < self.toolbar.mode_count())
+            {
+                SelectObject(dc, key_font);
+                caption(dc, r, &self.toolbar.shortcuts[slot], 0xffffff);
+                SelectObject(dc, old);
+                return;
+            }
+            for (i, (label, key)) in self.hints().enumerate() {
+                let y = r.top + 6 + i as i32 * row;
+                let flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+                SetTextColor(dc, 0xffffff);
+                render::text(dc, label, box_at(r.left + row / 2, y, row * 5, row), flags);
+                SelectObject(dc, key_font);
+                SetTextColor(dc, 0xffe4cd);
+                render::text(
+                    dc,
+                    key,
+                    box_at(r.left + row * 11 / 2, y, r.right - r.left - row * 6, row),
+                    flags | DT_RIGHT,
+                );
+                SelectObject(dc, font);
+            }
+            SelectObject(dc, old);
+        });
     }
 }

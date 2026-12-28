@@ -81,7 +81,17 @@ pub unsafe fn label(dc: HDC, x: i32, y: i32, s: &str) {
     SetTextColor(dc, 0xffffff);
     SetBkColor(dc, 0x292423);
     let txt = wide(s);
-    TextOutW(dc, x, y, txt.as_ptr(), (txt.len() - 1) as i32);
+    let mut size = zeroed();
+    GetTextExtentPoint32W(dc, txt.as_ptr(), (txt.len() - 1) as i32, &mut size);
+    let r = RECT {
+        left: x,
+        top: y,
+        right: x + size.cx + 4,
+        bottom: y + size.cy,
+    };
+    SetDCBrushColor(dc, 0x292423);
+    FillRect(dc, &r, GetStockObject(DC_BRUSH));
+    render::text16(dc, &txt[..txt.len() - 1], r, DT_SINGLELINE | DT_VCENTER);
 }
 // Each PNG is prefixed with its little-endian u16 length. The app icon closes the turn.
 thread_local! {static FRAMES: std::cell::Cell<&'static [u8]> = const { std::cell::Cell::new(&[]) };}
@@ -118,16 +128,18 @@ pub unsafe fn spin(h: HWND) {
     FRAMES.set(include_bytes!("../assets/spin.bin"));
     SetTimer(h, 8, 60, Some(rotate));
 }
-pub unsafe fn spin_if_enabled(h: HWND) {
+pub unsafe fn animations_enabled() -> bool {
     let mut enabled = 0i32;
-    if SystemParametersInfoW(
+    SystemParametersInfoW(
         SPI_GETCLIENTAREAANIMATION,
         0,
         (&mut enabled as *mut i32).cast(),
         0,
     ) != 0
         && enabled != 0
-    {
+}
+pub unsafe fn spin_if_enabled(h: HWND) {
+    if animations_enabled() {
         spin(h);
     }
 }
@@ -161,7 +173,7 @@ unsafe fn notify_icon(h: HWND, cmd: u32, icon: HICON) -> bool {
     if cmd == NIM_ADD {
         data.uFlags |= NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = WM_APP;
-        let tip = wide("DeskBox · 桌面百宝箱");
+        let tip = wide("DeskQube · 桌面魔方");
         let mut buffer = [0u16; 128];
         buffer[..tip.len()].copy_from_slice(&tip);
         data.szTip = buffer;
@@ -176,75 +188,83 @@ pub unsafe fn item(m: HMENU, id: u32, text: &str, checked: bool) {
         wide(text).as_ptr(),
     );
 }
-pub unsafe fn menu(h: HWND, cfg: &Settings, pin: bool, bin: &[Pin], paused: bool) -> u32 {
+#[test]
+fn pin_menu_tracks_configured_keys() {
+    unsafe {
+        let mut cfg = Settings::default();
+        let labels = |cfg: &Settings| {
+            let m = build_menu(cfg, true, &[], false);
+            let read = |id| {
+                let mut text = [0u16; 128];
+                let len = GetMenuStringW(m, id, text.as_mut_ptr(), 128, MF_BYCOMMAND);
+                String::from_utf16_lossy(&text[..len as usize])
+            };
+            let pair = [read(48), read(49)];
+            assert_eq!(read(31), "复制\tCtrl+C");
+            assert_eq!(read(35), "旋转 90°\tCtrl+Shift+K");
+            assert_eq!(read(36), "水平翻转");
+            DestroyMenu(m);
+            pair
+        };
+        cfg.0["LocalKeys"]["Rotate"] = 0x3004b.into();
+        cfg.0["LocalKeys"]["FlipH"] = 0.into();
+        assert_eq!(labels(&cfg), ["", ""]);
+        cfg.0["Ocr"]["Enabled"] = true.into();
+        cfg.0["Annotate"]["Enabled"] = true.into();
+        assert_eq!(labels(&cfg), ["提取文字\tCtrl+E", "标注\tCtrl+1"]);
+        cfg.0["Ocr"]["HotKeyData"] = 0x3004b.into();
+        cfg.0["Annotate"]["HotKeyData"] = 0x4004d.into();
+        assert_eq!(labels(&cfg), ["提取文字\tCtrl+Shift+K", "标注\tAlt+M"]);
+        cfg.0["Ocr"]["HotKeyData"] = 0.into();
+        cfg.0["Annotate"]["HotKeyData"] = 0.into();
+        assert_eq!(labels(&cfg), ["提取文字", "标注"]);
+        cfg.0["Modules"]["ScreenshotEnabled"] = false.into();
+        assert_eq!(labels(&cfg), ["", ""]);
+    }
+}
+unsafe fn build_menu(cfg: &Settings, pin: bool, bin: &[Pin], paused: bool) -> HMENU {
     let m = CreatePopupMenu();
+    let global = |id, checked| item(m, id, &cfg.command_label(id, "\t"), checked);
     if pin {
-        for (id, name) in [
-            (30, "关闭\tEsc"),
-            (31, "复制\tCtrl+C"),
-            (32, "剪切\tCtrl+X"),
-            (33, "另存为…\tCtrl+S"),
-            (34, "还原缩放\tCtrl+0"),
-            (35, "旋转 90°\tCtrl+R"),
-            (36, "水平翻转\tCtrl+H"),
-            (37, "垂直翻转\tCtrl+J"),
-        ] {
-            item(m, id, name, false)
+        let local = keys::Bindings::new(cfg);
+        item(m, 30, "关闭\tEsc", false);
+        for id in 31..=37 {
+            item(m, id, &local.label(keys::Cmd::pin(id), "\t"), false)
         }
-        if cfg.tool(OCR) {
-            item(m, 48, "提取文字\tCtrl+O", false)
-        }
-        if cfg.tool(EDIT) {
-            item(m, 49, "标注…\tCtrl+I", false)
+        for (tool, cmd) in [(OCR, 48), (EDIT, 49)] {
+            if cfg.tool(tool) {
+                item(m, cmd, &cfg.command_label(40 + tool as u32, "\t"), false)
+            }
         }
     } else {
-        item(
-            m,
-            13,
-            if cfg.0["Cleanup"]["DoubleCtrl"] == true {
-                "清理内存\t双击 Ctrl"
-            } else {
-                "清理内存"
-            },
-            false,
-        );
+        global(13, false);
         AppendMenuW(m, MF_SEPARATOR, 0, null());
-        for (i, name) in ["截图工具", "鼠标框选", "护眼助手"].iter().enumerate() {
-            item(m, 1 + i as u32, name, cfg.enabled(i))
+        for i in 0..3 {
+            global(1 + i as u32, cfg.enabled(i))
         }
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         if cfg.enabled(0) {
-            item(m, 5, "截图", false)
+            global(5, false)
         }
         if cfg.enabled(2) {
-            item(m, 6, "立即护眼", false)
+            global(6, false)
         }
-
         for i in STANDALONE {
             if cfg.tool(i) {
-                item(m, 40 + i as u32, TOOLS[i].1, false)
+                global(40 + i as u32, false)
             }
         }
         if cfg.tool(HISTORY) {
-            item(
-                m,
-                50,
-                if paused {
-                    "恢复剪贴板记录"
-                } else {
-                    "暂停剪贴板记录"
-                },
-                false,
-            )
+            global(50, paused)
         }
         if cfg.tool(LIVE) {
-            item(m, 47, "取消动态贴片穿透", false)
+            global(53, false)
         }
         item(m, 9, "开机自启", startup());
     }
     if !bin.is_empty() {
         if !pin {
-            item(m, 99 + bin.len() as u32, "恢复最近关闭", false);
+            global(52, false);
         }
         let sub = CreatePopupMenu();
         for (i, p) in bin.iter().enumerate().rev() {
@@ -255,13 +275,17 @@ pub unsafe fn menu(h: HWND, cfg: &Settings, pin: bool, bin: &[Pin], paused: bool
                 false,
             )
         }
-        item(sub, 10, "清空回收站", false);
+        item(sub, 10, &cfg.command_label(10, "\t"), false);
         AppendMenuW(m, MF_POPUP, sub as usize, w!("回收站"));
     }
-    item(m, 11, "设置…", false);
+    global(11, false);
     if !pin {
-        item(m, 12, "退出", false)
+        global(12, false)
     }
+    m
+}
+pub unsafe fn menu(h: HWND, cfg: &Settings, pin: bool, bin: &[Pin], paused: bool) -> u32 {
+    let m = build_menu(cfg, pin, bin, paused);
     let (x, y) = cursor();
     SetForegroundWindow(h);
     let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, h, null());

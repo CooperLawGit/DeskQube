@@ -120,18 +120,25 @@ impl Bitmap {
             return None;
         }
         let h = (p.len() / w as usize) as i32;
+        let (bmp, ptr) = Self::section(w, h, null_mut())?;
+        std::ptr::copy_nonoverlapping(p.as_ptr(), ptr, p.len());
+        Some(bmp)
+    }
+    pub unsafe fn section(w: i32, h: i32, mapping: HANDLE) -> Option<(Self, *mut u32)> {
+        if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 32_000_000 {
+            return None;
+        }
         let mut ptr = null_mut();
         let handle = CreateDIBSection(
             null_mut(),
             &Self::info(w, h),
             DIB_RGB_COLORS,
             &mut ptr,
-            null_mut(),
+            mapping,
             0,
         );
         let bmp = Self::attach(null_mut(), handle, w, h)?;
-        std::ptr::copy_nonoverlapping(p.as_ptr(), ptr.cast(), p.len());
-        Some(bmp)
+        (!ptr.is_null()).then_some((bmp, ptr.cast()))
     }
     pub unsafe fn clipboard_image(handle: HBITMAP) -> Option<Self> {
         let mut b: BITMAP = zeroed();

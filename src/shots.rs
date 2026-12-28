@@ -51,11 +51,14 @@ struct Toolbar {
     icon_font: std::cell::OnceCell<HFONT>,
     help_font: std::cell::OnceCell<HFONT>,
     key: (&'static str, u16),
-    shortcuts: Vec<Vec<u16>>,
+    shortcuts: Vec<String>,
+    ocr_hint: String,
+    local: keys::Bindings,
+    help: [(&'static str, String); 6],
     tools: Vec<usize>,
     selected: usize,
     bottom: bool,
-    unit: i32,
+    dpi: i32,
 }
 impl Drop for Toolbar {
     fn drop(&mut self) {
@@ -76,20 +79,41 @@ impl Drop for Toolbar {
 impl Toolbar {
     unsafe fn new(cfg: &Settings, dpi: u32, mode: Option<usize>) -> Self {
         let tools: Vec<_> = CAPTURE_TOOLS.into_iter().filter(|&i| cfg.tool(i)).collect();
+        use keys::Cmd::{Cycle, Lens, Pointer, Shot};
+        let local = keys::Bindings::new(cfg);
+        let pointers = [Pointer(0, -1), Pointer(-1, 0), Pointer(0, 1), Pointer(1, 0)]
+            .map(|cmd| local.name(cmd))
+            .map(|s| if s.is_empty() { "–".into() } else { s })
+            .join(" ");
+        let hint = |cmd: keys::Cmd| (cmd.title(), local.name(cmd));
         let mut bar = Self {
+            help: [
+                ("移动指针", pointers),
+                hint(Lens),
+                hint(Shot(Action::Copy)),
+                hint(Shot(Action::Save)),
+                hint(Shot(Action::Pin)),
+                hint(Cycle),
+            ],
+            local,
             label_font: Default::default(),
             key_font: Default::default(),
             icon_font: Default::default(),
             help_font: Default::default(),
             key: cfg.toolbar_key(),
+            ocr_hint: if tools.contains(&OCR) {
+                cfg.command_label(40 + OCR as u32, "  ")
+            } else {
+                String::new()
+            },
             shortcuts: std::iter::once("Screenshot")
                 .chain(tools.iter().map(|&i| TOOLS[i].0))
-                .map(|name| wide(&cfg.shortcut_text(name)))
+                .map(|name| cfg.shortcut_text(name))
                 .collect(),
             tools,
             selected: 0,
             bottom: false,
-            unit: (dpi.max(96) as i32 * 42 + 48) / 96,
+            dpi: dpi.max(96) as i32,
         };
         bar.selected = bar.slot(mode).unwrap_or(0);
         bar
@@ -104,114 +128,111 @@ impl Toolbar {
                 .map(|index| index + 1),
         }
     }
-    fn height(&self) -> i32 {
-        self.unit * 4 / 3
+    fn mode_count(&self) -> usize {
+        if self.tools.is_empty() {
+            0
+        } else {
+            self.tools.len() + 1
+        }
+    }
+    fn px(&self, size: i32) -> i32 {
+        (size * self.dpi + 48) / 96
+    }
+    fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        std::iter::once("普通截图")
+            .chain(self.tools.iter().map(|&i| TOOLS[i].1))
+            .take(self.mode_count())
+    }
+    fn step(&self, width: i32) -> i32 {
+        self.px(40).min(width / (self.mode_count() as i32 * 2 + 3))
     }
     fn area(&self, Area(x, y, w, h): Area) -> Area {
-        let slots = self.tools.len() as i32 * 2 + 3;
-        let width = slots * (self.unit * 5 / 4).min(w / slots);
+        let slots = self.mode_count() as i32 * 2 + 3;
+        let width = slots * self.step(w);
+        let height = self.px(32);
+        let margin = self.px(10);
         let top = if self.bottom {
-            y + h - self.height() - 16
+            y + h - height - margin
         } else {
-            y + 16
+            y + margin
         };
-        Area(x + (w - width) / 2, top, width, self.height())
+        Area(x + (w - width) / 2, top, width, height)
     }
     fn hit(&self, monitor: Area, p: Point) -> Option<usize> {
-        if self.tools.is_empty() {
-            return None;
-        }
         let a = self.area(monitor);
         if !a.contains(p) {
             return None;
         }
-        let step = a.2 / (self.tools.len() as i32 * 2 + 3);
-        Some(((p.0 - a.0) / (2 * step.max(1))) as usize)
+        Some(((p.0 - a.0) / (2 * self.step(monitor.2))) as usize)
+    }
+    fn rect(&self, bounds: Area, monitor: Area) -> RECT {
+        let Area(x, y, w, h) = self.area(monitor);
+        let left = x - bounds.0;
+        let top = y - bounds.1;
+        RECT {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        }
     }
     unsafe fn paint(&self, h: HWND, dc: HDC, bounds: Area, monitor: Area, p: Point) {
-        if self.tools.is_empty() {
-            return;
-        }
-        let Area(x, y, width, height) = self.area(monitor);
-        let (x, y) = (x - bounds.0, y - bounds.1);
-        let mut r = RECT {
-            left: x,
-            top: y,
-            right: x + width,
-            bottom: y + height,
-        };
-        if RectVisible(dc, &r) == 0 {
-            return;
-        }
-        panel::block(dc, r, 0x33271f, 0x625244, 16);
-        let step = width / (self.tools.len() as i32 * 2 + 3);
-        let hover = self.hit(monitor, p);
-        let font = *self
-            .help_font
-            .get_or_init(|| panel::font(h, 14, 500, false));
-        let old = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT as i32);
-        for (i, name) in std::iter::once("普通截图")
-            .chain(self.tools.iter().map(|&i| TOOLS[i].1))
-            .chain([if self.bottom { "↑" } else { "↓" }])
-            .enumerate()
-        {
-            r.left = x + 2 * i as i32 * step + 4;
-            r.right = (r.left + 2 * step - 8).min(x + width - 4);
-            r.top = y + 4;
-            r.bottom = y + height - 4;
-            if i == self.selected || hover == Some(i) {
-                let color = if i == self.selected {
-                    0xd66816
-                } else {
-                    0x544333
+        let r = self.rect(bounds, monitor);
+        render::batch(dc, r, None, || {
+            let step = self.step(monitor.2);
+            let pad = self.px(3);
+            let hover = self.hit(monitor, p);
+            let opacity = if hover.is_some() { 228 } else { 180 };
+            panel::block_alpha(dc, r, 0x241c15, 0x241c15, self.px(14), opacity);
+            let font = *self
+                .help_font
+                .get_or_init(|| panel::font(h, 13, 500, false));
+            let old = SelectObject(dc, font);
+            SetBkMode(dc, TRANSPARENT as i32);
+            for (i, name) in self
+                .names()
+                .chain(["快捷键", if self.bottom { "↑" } else { "↓" }])
+                .enumerate()
+            {
+                let left = r.left + 2 * i as i32 * step;
+                let r = RECT {
+                    left: left + pad,
+                    right: (left + 2 * step).min(r.right) - pad,
+                    top: r.top + pad,
+                    bottom: r.bottom - pad,
                 };
-                panel::block(dc, r, color, color, 12);
+                let selected = i < self.mode_count() && i == self.selected;
+                if selected || hover == Some(i) {
+                    let color = if selected { 0xd66816 } else { 0x544333 };
+                    panel::block(dc, r, color, color, self.px(9));
+                }
+                SetTextColor(
+                    dc,
+                    if i < self.mode_count() {
+                        0xffffff
+                    } else {
+                        0xffe9da
+                    },
+                );
+                let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+                render::text(dc, name, r, flags);
             }
-            SetTextColor(
-                dc,
-                if i == self.selected {
-                    0xffffff
-                } else {
-                    0xffe9da
-                },
-            );
-            let key = self.shortcuts.get(i);
-            let mut key_rect = r;
-            if key.is_some() {
-                r.bottom = y + height * 8 / 15;
-                key_rect.top = r.bottom;
-            }
-            let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
-            DrawTextW(dc, wide(name).as_ptr(), -1, &mut r, flags);
-            let Some(key) = key else { continue };
-            SetTextColor(
-                dc,
-                if i == self.selected {
-                    0xffffff
-                } else {
-                    0xe7c6b8
-                },
-            );
-            let key_font = *self.key_font.get_or_init(|| panel::font(h, 12, 400, false));
-            let old_key_font = SelectObject(dc, key_font);
-            DrawTextW(dc, key.as_ptr(), -1, &mut key_rect, flags);
-            SelectObject(dc, old_key_font);
-        }
-        SelectObject(dc, old);
+            SelectObject(dc, old);
+        });
     }
 }
 pub struct Overlay {
     editor: Option<draw::Canvas>,
     toolbar: Toolbar,
     pub h: HWND,
-    pub screen: Bitmap,
+    screen: Option<Bitmap>,
     pub bounds: Area,
     windows: Vec<Area>,
     start: Option<Point>,
     pub target: Option<Area>,
     pointer: Point,
     lens: bool,
+    pub alt_alone: bool,
     monitor: Area,
 }
 unsafe extern "system" fn collect(h: HWND, p: isize) -> i32 {
@@ -223,43 +244,317 @@ unsafe extern "system" fn collect(h: HWND, p: isize) -> i32 {
     }
     1
 }
+#[test]
+fn capture_controls_leave_source_unchanged() {
+    unsafe {
+        let mut cfg = Settings::default();
+        for i in CAPTURE_TOOLS {
+            cfg.0[TOOLS[i].0]["Enabled"] = true.into();
+        }
+        let bounds = Area(0, 0, 856, 528);
+        let source = vec![0x91acb7; (bounds.2 * bounds.3) as usize];
+        let h = CreateWindowExW(
+            0,
+            w!("Static"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            bounds.2,
+            bounds.3,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!h.is_null());
+        let mut overlay = Overlay {
+            h,
+            editor: None,
+            toolbar: Toolbar::new(&cfg, 96, Some(EDIT)),
+            bounds,
+            monitor: bounds,
+            screen: Bitmap::from_pixels(bounds.2, &source),
+            windows: vec![],
+            start: None,
+            target: Some(Area(405, 180, 340, 190)),
+            pointer: (500, 300),
+            lens: false,
+            alt_alone: false,
+        };
+        let frame = Bitmap::from_pixels(bounds.2, &source).unwrap();
+        overlay.paint(frame.dc);
+        if std::env::var_os("DESKQUBE_PREVIEW").is_some() {
+            let mut times = vec![];
+            for _ in 0..30 {
+                let start = Instant::now();
+                overlay.paint(frame.dc);
+                times.push(start.elapsed());
+            }
+            times.sort();
+            println!("capture UI redraw p50 {:?}, p95 {:?}", times[14], times[28]);
+        }
+        let pixels = frame.pixels().unwrap();
+        let count = |rows: std::ops::Range<usize>, columns: std::ops::Range<usize>| {
+            pixels
+                .chunks_exact(bounds.2 as usize)
+                .enumerate()
+                .filter(|(y, _)| rows.contains(y))
+                .map(|(_, row)| {
+                    row[columns.clone()]
+                        .iter()
+                        .filter(|&&p| p & 0xffffff == 0xffffff)
+                        .count()
+                })
+                .sum::<usize>()
+        };
+        let Area(x, y, w, height) = overlay.toolbar.area(bounds);
+        assert!(height <= 34 && w <= 610, "idle bar {w}×{height}");
+        assert!(count(y as usize..(y + height) as usize, 0..856) > 10);
+        assert!(overlay.help_rect().is_none());
+        for row in 280..528 {
+            let start = row * 856;
+            assert_eq!(&pixels[start..start + 320], &source[start..start + 320]);
+        }
+        let sample = ((y + 3) * bounds.2 + x + 12) as usize;
+        assert!(
+            (0x33..0xb7).contains(&(pixels[sample] & 255)),
+            "background should show through"
+        );
+        assert_eq!(overlay.screen().pixels().unwrap(), source);
+        assert_eq!(overlay.toolbar.ocr_hint, "提取文字  Ctrl+E");
+        cfg.0["Ocr"]["HotKeyData"] = 0x3004b.into();
+        assert_eq!(
+            Toolbar::new(&cfg, 96, None).ocr_hint,
+            "提取文字  Ctrl+Shift+K"
+        );
+        cfg.0["Ocr"]["HotKeyData"] = 0.into();
+        assert_eq!(Toolbar::new(&cfg, 96, None).ocr_hint, "提取文字");
+        if let Some(folder) = std::env::var_os("DESKQUBE_PREVIEW") {
+            let _graphics = GraphicsRuntime::start().unwrap();
+            let path = std::path::PathBuf::from(folder).join("DeskQube-capture.png");
+            assert!(frame.save(path.to_str().unwrap()));
+        }
+        let hint_height = |o: &Overlay| {
+            let r = o.help_rect().unwrap();
+            r.bottom - r.top
+        };
+        let help = (x + w - 80, y + height / 2);
+        overlay.update(help, false);
+        assert!(overlay.choose(help));
+        assert_eq!(overlay.mode(), Some(EDIT));
+        overlay.paint(frame.dc);
+        if let Some(folder) = std::env::var_os("DESKQUBE_PREVIEW") {
+            let _graphics = GraphicsRuntime::start().unwrap();
+            let path = std::path::PathBuf::from(folder).join("DeskQube-capture-help.png");
+            assert!(frame.save(path.to_str().unwrap()));
+        }
+        let edited_height = hint_height(&overlay);
+        assert!(overlay.mode_hotkey(Some(PICK)).is_none());
+        assert!(hint_height(&overlay) < edited_height);
+        assert!(overlay.mode_hotkey(None).is_none());
+        assert!(hint_height(&overlay) > edited_height);
+        overlay.update((x + 40, y + height / 2), false);
+        assert!(hint_height(&overlay) < edited_height);
+        overlay.cycle();
+        assert_eq!(overlay.mode(), Some(EDIT));
+        assert!(overlay.choose((x + w - 20, y + height / 2)));
+        assert!(overlay.help_rect().is_none());
+        let bar = overlay.toolbar.area(bounds);
+        assert!(bar.1 > bounds.3 / 2);
+        overlay.update((help.0, bar.1 + height / 2), false);
+        assert!(overlay.help_rect().unwrap().bottom <= bar.1);
+        overlay.update((500, 300), false);
+        assert!(overlay.help_rect().is_none());
+        overlay.mode_hotkey(None);
+        // A popup must disappear even if only its previous footprint is repainted.
+        overlay.update((help.0, bar.1 + height / 2), false);
+        overlay.paint(frame.dc);
+        let popup = overlay.help_rect().unwrap();
+        overlay.update((500, 300), false);
+        let saved = SaveDC(frame.dc);
+        IntersectClipRect(frame.dc, popup.left, popup.top, popup.right, popup.bottom);
+        overlay.paint(frame.dc);
+        RestoreDC(frame.dc, saved);
+        let cleared = frame.pixels().unwrap();
+        for row in popup.top..popup.bottom {
+            let range =
+                (row * bounds.2 + popup.left) as usize..(row * bounds.2 + popup.right) as usize;
+            assert_eq!(cleared[range.clone()], source[range]);
+        }
+        // Check DPI scaling and negative virtual desktop coordinates without moving a real window.
+        for (dpi, width, height) in [(96, 480, 320), (144, 1280, 720), (192, 1920, 1080)] {
+            overlay.monitor = Area(-width, -height, width, height);
+            overlay.bounds = Area(-width, -height, width * 2, height * 2);
+            overlay.toolbar = Toolbar::new(&cfg, dpi, None);
+            for bottom in [false, true] {
+                overlay.toolbar.bottom = bottom;
+                let Area(x, y, w, h) = overlay.toolbar.area(overlay.monitor);
+                assert!(x >= -width && x + w <= 0 && y >= -height && y + h <= 0);
+                let step = overlay.toolbar.step(width);
+                for slot in 0..=overlay.toolbar.mode_count() {
+                    overlay.pointer = (x + (2 * slot as i32 + 1) * step, y + h / 2);
+                    assert_eq!(
+                        overlay.toolbar.hit(overlay.monitor, overlay.pointer),
+                        Some(slot)
+                    );
+                    let r = overlay.help_rect().unwrap();
+                    assert!(r.left >= 0 && r.top >= 0 && r.right <= width && r.bottom <= height);
+                }
+            }
+        }
+        overlay.bounds = bounds;
+        overlay.monitor = bounds;
+        overlay.toolbar = Toolbar::new(&Settings::default(), 96, None);
+        assert_eq!(overlay.toolbar.mode_count(), 0);
+        let Area(x, y, w, height) = overlay.toolbar.area(bounds);
+        assert!(w <= 120 && overlay.choose((x + 10, y + 10)));
+        assert!(overlay.help_rect().is_some() && overlay.mode().is_none());
+        assert!(!overlay.choose((x + w, y + height)));
+        overlay.toolbar = Toolbar::new(&cfg, 96, None);
+        overlay.pointer = (500, 300);
+        // Repainting only the invalid rectangles must give the exact same frame as a full draw.
+        overlay.start = Some((18, 25));
+        overlay.target = Some(Area(18, 25, 801, 472));
+        overlay.paint(frame.dc);
+        let reference = Bitmap::from_pixels(bounds.2, &source).unwrap();
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let strip = CreateRectRgn(0, 0, 0, 0);
+        let repaint = |o: &mut Overlay, dst: HDC, p| {
+            let old = o.target;
+            o.update(p, false);
+            SetRectRgn(region, 0, 0, 0, 0);
+            for a in [old, o.target].into_iter().flatten() {
+                o.frame_regions(a, |r| {
+                    SetRectRgn(strip, r.left, r.top, r.right, r.bottom);
+                    CombineRgn(region, region, strip, RGN_OR);
+                });
+            }
+            SelectClipRgn(dst, region);
+            o.paint(dst);
+            SelectClipRgn(dst, null_mut());
+        };
+        for p in [(834, 502), (180, 94), (19, 26), (855, 527)] {
+            repaint(&mut overlay, frame.dc, p);
+            let center = PtInRegion(region, 420, 260);
+            overlay.paint(reference.dc);
+            assert!(
+                frame.pixels().unwrap() == reference.pixels().unwrap(),
+                "drag to {p:?}"
+            );
+            if p == (834, 502) {
+                assert_eq!(center, 0);
+            }
+        }
+        assert_eq!(overlay.output().map(|b| (b.w, b.h)), Some((837, 502)));
+        overlay.target = Some(bounds);
+        overlay.lock();
+        assert!(matches!(overlay.mode_hotkey(Some(OCR)), Some(Action::Ocr)));
+        assert!(matches!(
+            overlay.mode_hotkey(Some(EDIT)),
+            Some(Action::Tool(1))
+        ));
+        overlay.editor.as_mut().unwrap().drawing = true;
+        assert!(overlay.mode_hotkey(Some(OCR)).is_none());
+        overlay.editor.as_mut().unwrap().drawing = false;
+        assert!(overlay.shortcut(VK_O.into(), false).is_none());
+        cfg.0["LocalKeys"]["Copy"] = 0x3004b.into();
+        cfg.0["LocalKeys"]["Rectangle"] = 0x2004c.into();
+        cfg.0["LocalKeys"]["SaveAs"] = 0.into();
+        overlay.toolbar = Toolbar::new(&cfg, 96, None);
+        assert!(overlay.shortcut(0x20043, false).is_none());
+        assert!(overlay.shortcut(0x20053, false).is_none());
+        assert_eq!(overlay.shortcut(0x3004b, false), Some(Action::Copy));
+        assert_eq!(overlay.shortcut(0x2004c, false), Some(Action::Tool(2)));
+        assert!(overlay.shortcut(0x2004c, true).is_none());
+        assert!(overlay.shortcut(VK_1.into(), false).is_none());
+        assert!(overlay.hints().any(|v| v == ("复制", "Ctrl+Shift+K")));
+        assert!(!overlay.hints().any(|v| v.0 == "另存为"));
+        overlay.frame_regions(bounds, |r| {
+            assert!(r.left <= 0 && r.top <= 0 && r.right >= bounds.2 && r.bottom >= bounds.3);
+        });
+        let edited = overlay.output().unwrap();
+        assert_ne!(edited.dc, overlay.screen().dc);
+        overlay.editor = None;
+        overlay.start = Some((18, 25));
+        if std::env::var_os("DESKQUBE_PREVIEW").is_some() {
+            overlay.bounds = Area(0, 0, 3840, 2160);
+            overlay.monitor = overlay.bounds;
+            overlay.screen = Some(Bitmap::section(3840, 2160, null_mut()).unwrap().0);
+            let dst = Bitmap::section(3840, 2160, null_mut()).unwrap().0;
+            let mut times = Vec::new();
+            for i in 0..41 {
+                let start = Instant::now();
+                repaint(&mut overlay, dst.dc, (3710 + i, 2010 + i));
+                GdiFlush();
+                times.push(start.elapsed());
+            }
+            times.sort();
+            println!("4K selection drag p50 {:?}, p95 {:?}", times[20], times[38]);
+        }
+        DeleteObject(strip);
+        DeleteObject(region);
+        overlay.target = Some(overlay.bounds);
+        let screen = overlay.screen().dc;
+        let pin = overlay.finish().unwrap();
+        assert_eq!(
+            pin.dc, screen,
+            "a full unedited capture should reuse the bitmap"
+        );
+        assert_eq!(IsWindow(h), 0);
+        assert_ne!(GetPixel(pin.dc, 0, 0), CLR_INVALID);
+    }
+}
 impl Overlay {
+    pub fn screen(&self) -> &Bitmap {
+        self.screen
+            .as_ref()
+            .expect("screen is only taken on finish")
+    }
+
+    pub unsafe fn finish(mut self) -> Option<Bitmap> {
+        if !self.locked() && self.target == Some(self.bounds) {
+            return self.screen.take();
+        }
+        self.output()
+    }
+
     pub fn mode(&self) -> Option<usize> {
         self.toolbar
             .selected
             .checked_sub(1)
             .map(|i| self.toolbar.tools[i])
     }
-    unsafe fn invalidate_bar(&self) {
-        if self.toolbar.tools.is_empty() {
-            return;
+    unsafe fn invalidate_controls(&self) {
+        InvalidateRect(self.h, &self.toolbar.rect(self.bounds, self.monitor), 0);
+        if let Some(r) = self.help_rect() {
+            InvalidateRect(self.h, &r, 0);
         }
-        let Area(x, y, w, h) = self.toolbar.area(self.monitor);
-        let (x, y) = (x - self.bounds.0, y - self.bounds.1);
-        InvalidateRect(
-            self.h,
-            &RECT {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
-            },
-            0,
-        );
     }
     unsafe fn select_slot(&mut self, slot: usize, p: Point) {
         if self.start.is_some() || self.locked() {
             return;
         }
+        self.invalidate_controls();
         self.toolbar.selected = slot;
         self.update(p, false);
-        self.invalidate_bar();
+        self.invalidate_controls();
         SetTimer(self.h, 6, 30_000, None);
     }
-    pub unsafe fn switch_mode(&mut self, mode: Option<usize>) {
-        if let Some(slot) = self.toolbar.slot(mode) {
-            self.select_slot(slot, self.pointer);
+    pub unsafe fn mode_hotkey(&mut self, mode: Option<usize>) -> Option<Action> {
+        let slot = self.toolbar.slot(mode)?;
+        if let Some(editor) = &self.editor {
+            if self.start.is_some() || editor.drawing {
+                return None;
+            }
+            return match mode {
+                Some(OCR) => Some(Action::Ocr),
+                Some(EDIT) if editor.kind != 1 => Some(Action::Tool(1)),
+                _ => None,
+            };
         }
+        self.select_slot(slot, self.pointer);
+        None
     }
     pub unsafe fn choose(&mut self, p: Point) -> bool {
         if self.start.is_some() {
@@ -268,12 +563,16 @@ impl Overlay {
         let Some(slot) = self.toolbar.hit(self.monitor, p) else {
             return false;
         };
-        if slot > self.toolbar.tools.len() {
+        if slot > self.toolbar.mode_count() {
+            self.invalidate_controls();
             self.toolbar.bottom = !self.toolbar.bottom;
             self.update(p, false);
-            InvalidateRect(self.h, null(), 0);
-        } else {
+            self.invalidate_controls();
+            self.invalidate_lens();
+        } else if slot < self.toolbar.mode_count() {
             self.select_slot(slot, p);
+        } else {
+            self.update(p, false);
         }
         true
     }
@@ -329,7 +628,7 @@ impl Overlay {
         let (cx, cy) = self.pointer;
         fill(dc, Area(x, y, 168, 216), PANEL);
         let c = self
-            .screen
+            .screen()
             .magnify(dc, (x, y), (cx - self.bounds.0, cy - self.bounds.1));
         for d in [0, 89] {
             fill(dc, Area(x + d, y + 84, 79, 1), BLUE);
@@ -378,8 +677,9 @@ impl Overlay {
             monitor: monitor_at(pt, bounds),
             pointer: pt,
             lens: true,
+            alt_alone: false,
             h,
-            screen,
+            screen: Some(screen),
             bounds,
             windows,
             start: None,
@@ -389,24 +689,25 @@ impl Overlay {
     pub unsafe fn update(&mut self, p: Point, down: bool) {
         if self.pointer != p {
             let moved_monitor = !self.monitor.contains(p);
-            if self.start.is_none()
+            let changed = self.start.is_none()
                 && (moved_monitor
                     || self.toolbar.hit(self.monitor, self.pointer)
-                        != self.toolbar.hit(self.monitor, p))
-            {
-                self.invalidate_bar();
+                        != self.toolbar.hit(self.monitor, p));
+            if changed {
+                self.invalidate_controls();
             }
             self.invalidate_lens();
             self.pointer = p;
             if moved_monitor {
                 self.monitor = monitor_at(p, self.bounds);
-                self.invalidate_bar();
-                InvalidateRect(self.h, null(), 0);
+            }
+            if changed {
+                self.invalidate_controls();
             }
             self.invalidate_lens();
         }
         if down {
-            InvalidateRect(self.h, null(), 0);
+            self.invalidate_controls();
             SetCapture(self.h);
             self.start = Some(p)
         }
@@ -424,8 +725,7 @@ impl Overlay {
             self.target = next;
         }
     }
-    fn target_rect(&self, Area(x, y, w, h): Area) -> RECT {
-        let margin = self.thickness() + 6;
+    fn target_rect(&self, Area(x, y, w, h): Area, margin: i32) -> RECT {
         let left = x - self.bounds.0;
         let top = y - self.bounds.1;
         RECT {
@@ -437,26 +737,62 @@ impl Overlay {
     }
     unsafe fn invalidate_target(&self, a: Area) {
         if !self.h.is_null() {
-            InvalidateRect(self.h, &self.target_rect(a), 0);
+            self.frame_regions(a, |r| {
+                InvalidateRect(self.h, &r, 0);
+            });
         }
+    }
+
+    fn frame_regions(&self, a: Area, mut visit: impl FnMut(RECT)) {
+        let margin = self.thickness() + 6;
+        let outer = self.target_rect(a, margin);
+        // Only the frame, handles and size label move. Annotations can cover the entire crop.
+        let left = a.0 - self.bounds.0 + margin;
+        let right = a.0 - self.bounds.0 + a.2 - margin;
+        let top = a.1 - self.bounds.1 + margin + 24;
+        let bottom = a.1 - self.bounds.1 + a.3 - margin;
+        if self.locked() || left >= right || top >= bottom {
+            return visit(outer);
+        }
+        visit(RECT {
+            bottom: top,
+            ..outer
+        });
+        visit(RECT {
+            top: bottom,
+            ..outer
+        });
+        visit(RECT {
+            top,
+            bottom,
+            right: left,
+            ..outer
+        });
+        visit(RECT {
+            top,
+            bottom,
+            left: right,
+            ..outer
+        });
     }
 
     pub unsafe fn paint(&self, dc: HDC) {
         let Area(l, t, w, h) = self.bounds;
-        self.screen.draw(dc, Area(0, 0, w, h));
+        self.screen().draw(dc, Area(0, 0, w, h));
         let state = SaveDC(dc);
         let font = *self
             .toolbar
             .label_font
             .get_or_init(|| CreateFontW(-14, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI")));
         SelectObject(dc, font);
+        let thickness = self.thickness();
         if let Some(Area(x, y, w, h)) = self
             .target
-            .filter(|a| RectVisible(dc, &self.target_rect(*a)) != 0)
+            .filter(|a| RectVisible(dc, &self.target_rect(*a, thickness + 6)) != 0)
         {
             let x = x - l;
             let y = y - t;
-            let margin = self.thickness() + 1;
+            let margin = thickness + 1;
             // Paint outside the crop, moving the frame inward only at screen edges.
             let left = (x - margin).max(0);
             let top = (y - margin).max(0);
@@ -643,6 +979,7 @@ impl Drop for Pin {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        render::release();
         unsafe {
             KillTimer(self.h, 6);
             if GetCapture() == self.h {

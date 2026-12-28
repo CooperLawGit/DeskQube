@@ -5,12 +5,15 @@ mod draw;
 mod eye;
 mod geometry;
 mod history;
+mod keys;
 mod live;
 mod memory;
 mod mouse;
 mod ocr;
 mod panel;
+mod render;
 mod scroll;
+mod search;
 mod settings;
 mod shots;
 mod taskbar;
@@ -44,18 +47,42 @@ use windows_sys::{
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
-const NAME: *const u16 = w!("DeskBox");
+const NAME: *const u16 = w!("DeskQube");
 const HOTKEY_CAPTURE: u32 = WM_APP + 2;
 const OPEN: u32 = WM_APP + 20;
 const SCROLL_END: u32 = WM_APP + 33;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+
+fn write_atomic(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::{fs, io};
+    fs::create_dir_all(path.parent().unwrap())?;
+    let staging = path.with_added_extension("new");
+    // Recover from interrupted writes without truncating the target of a stale link.
+    if let Err(e) = fs::remove_file(&staging) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
+        }
+    }
+    let mut file = fs::File::create_new(&staging)?;
+    let result = write(&mut file).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&staging, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    result
+}
+
 unsafe fn warn(s: &str) {
     MessageBoxW(
         null_mut(),
         wide(s).as_ptr(),
-        w!("DeskBox · 桌面百宝箱"),
+        w!("DeskQube · 桌面魔方"),
         MB_ICONWARNING | MB_TOPMOST,
     );
 }
@@ -83,6 +110,7 @@ struct App {
     live: Vec<live::Live>,
     scroll: Option<Box<scroll::Scroll>>,
     history: history::History,
+    search: Option<search::Search>,
     listening: bool,
     paused: bool,
     ocr: Option<ocr::Job>,
@@ -93,6 +121,98 @@ struct App {
     meter: taskbar::Meter,
 }
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+#[test]
+#[ignore = "opt-in: open the annotation window for a test pin"]
+fn pin_hotkeys_use_the_current_bitmap() {
+    if std::env::var_os("DESKQUBE_PIN_TEST").is_none() {
+        return;
+    }
+    unsafe {
+        assert!(register_class());
+        let h = popup(Area(0, 0, 1, 1), false, 0).unwrap();
+        let mut app = App {
+            owner: h,
+            ..App::default()
+        };
+        app.cfg.0["Ocr"]["Enabled"] = true.into();
+        app.cfg.0["Annotate"]["Enabled"] = true.into();
+        app.cfg.0["Ocr"]["HotKeyData"] = 0x3004b.into();
+        app.cfg.0["Annotate"]["HotKeyData"] = 0x4004d.into();
+        let bmp = Bitmap::from_pixels(200, &[0xeeeeee; 200 * 48]).unwrap();
+        TextOutW(bmp.dc, 10, 8, w!("DeskQube test"), 13);
+        let pin = Pin::new(bmp, 100, 100).unwrap();
+        let target = pin.h;
+        app.pins.push(pin);
+        let key = |vk: u16, flags: u32| ((vk as isize) << 16) | flags as isize;
+        app.event(h, WM_HOTKEY, 40 + OCR, key(VK_E, MOD_CONTROL));
+        app.event(h, WM_HOTKEY, 40 + EDIT, key(VK_1, MOD_CONTROL));
+        assert!(app.ocr.is_none() && app.canvas.is_none());
+        app.capture_hotkey(40 + OCR, target);
+        assert!(app.ocr.is_some());
+        app.capture_hotkey(40 + EDIT, target);
+        let base = app.canvas.as_ref().unwrap().base.as_ref().unwrap();
+        assert!(base.pixels().unwrap() == app.pins[0].bmp.pixels().unwrap());
+        assert!(app.overlay.is_none());
+        let mut msg = zeroed();
+        assert_eq!(
+            PeekMessageW(&mut msg, h, HOTKEY_CAPTURE, HOTKEY_CAPTURE, PM_REMOVE),
+            0
+        );
+        app.capture_hotkey(40 + OCR, GetDesktopWindow());
+        assert_ne!(
+            PeekMessageW(&mut msg, h, HOTKEY_CAPTURE, HOTKEY_CAPTURE, PM_REMOVE),
+            0
+        );
+        assert_eq!(msg.wParam, 40 + OCR);
+        KillTimer(h, 15);
+        drop(app);
+        DestroyWindow(h);
+    }
+}
+#[test]
+fn pin_hotkeys_target_only_the_foreground_pin() {
+    unsafe {
+        assert!(register_class());
+        let mut app = App::default();
+        let pin = Pin::new(Bitmap::from_pixels(12, &[0; 144]).unwrap(), 0, 0).unwrap();
+        let target = pin.h;
+        app.pins.push(pin);
+        assert_eq!(app.pin_command(target, Some(OCR)), Some(48));
+        assert_eq!(app.pin_command(target, Some(EDIT)), Some(49));
+        assert_eq!(app.pin_command(target, Some(SCROLL)), None);
+        assert_eq!(app.pin_command(target, None), None);
+        assert_eq!(app.pin_command(GetDesktopWindow(), Some(OCR)), None);
+        app.close_pin(0);
+        assert_eq!(app.pin_command(target, Some(EDIT)), None);
+    }
+}
+#[test]
+fn rebound_pin_and_drawing_keys_dispatch_once() {
+    unsafe {
+        let _graphics = GraphicsRuntime::start().unwrap();
+        assert!(register_class());
+        let mut app = App::default();
+        let pin = Pin::new(Bitmap::from_pixels(12, &[0; 96]).unwrap(), 0, 0).unwrap();
+        let h = pin.h;
+        app.pins.push(pin);
+        app.cfg.0["LocalKeys"]["Rotate"] = VK_F8.into();
+        app.cfg.0["LocalKeys"]["Rectangle"] = VK_F7.into();
+        keys::apply(&app.cfg);
+        app.event(h, WM_KEYDOWN, VK_F8 as usize, 0);
+        assert_eq!(app.pins[0].bmp.w, 8);
+        app.event(h, WM_KEYDOWN, VK_F8 as usize, 1 << 30);
+        assert_eq!(app.pins[0].bmp.w, 8);
+        let mut canvas = draw::Canvas::embedded(h, Area(0, 0, 12, 8));
+        canvas.input(WM_KEYDOWN, VK_1 as usize, (0, 0));
+        assert_ne!(canvas.kind, 2);
+        canvas.input(WM_KEYDOWN, VK_F7 as usize, (0, 0));
+        assert_eq!(canvas.kind, 2);
+        assert_eq!(keys::menu(keys::Cmd::Shot(Action::Tool(2))), "矩形\tF7");
+        keys::apply(&Settings::default());
+        app.event(h, WM_KEYDOWN, VK_F8 as usize, 0);
+        assert_eq!(app.pins[0].bmp.w, 8);
+    }
+}
 impl App {
     unsafe fn configure_history(&mut self) {
         let h = self.owner;
@@ -116,7 +236,11 @@ impl App {
         }
     }
     unsafe fn configure_input(&self) {
-        memory::shortcut(self.owner, self.cfg.0["Cleanup"]["DoubleCtrl"] == true);
+        memory::shortcut(
+            self.owner,
+            self.cfg.0["Cleanup"]["DoubleCtrl"] == true,
+            self.search.is_some() && self.cfg.win_f(),
+        );
         let key = if self.cfg.enabled(1) {
             self.cfg.selection_key()
         } else {
@@ -128,7 +252,35 @@ impl App {
     }
     unsafe fn apply(&mut self, old: Option<&Settings>) {
         let h = self.owner;
+        panel::set_theme(self.cfg.theme());
+        keys::apply(&self.cfg);
         self.configure_history();
+        let reset_cache = old.is_some_and(|o| {
+            o.search_cache()
+                && (!self.cfg.search_cache() || o.search_root() != self.cfg.search_root())
+        });
+        if reset_cache {
+            self.search = None;
+            if let Err(e) = search::clear_cache() {
+                warn(&format!("无法删除搜索缓存。{e}"));
+            }
+        }
+        if !self.cfg.tool(SEARCH) {
+            self.search = None;
+        } else if self.search.is_none()
+            || old.is_some_and(|o| {
+                o.search_root() != self.cfg.search_root()
+                    || o.search_cache() != self.cfg.search_cache()
+            })
+        {
+            self.search = None;
+            match search::Search::new(h, self.cfg.search_root(), self.cfg.search_cache()) {
+                Ok(search) => self.search = Some(search),
+                Err(e) => warn(&format!("无法启动快捷搜索。{e}")),
+            }
+        } else if let Some(window) = &self.search {
+            window.update_theme(self.cfg.theme());
+        }
         if !self.cfg.tool(OCR) {
             self.ocr = None;
             KillTimer(h, 15);
@@ -205,7 +357,13 @@ impl App {
         if !self.cfg.tool(i) {
             return;
         }
-        if i == HISTORY {
+        if i == SEARCH {
+            if let Some(window) = &self.search {
+                window.toggle(self.cfg.theme(), target);
+            } else {
+                warn("快捷搜索未启动，请检查搜索范围并重新保存设置。");
+            }
+        } else if i == HISTORY {
             if let Some(pin) = self.history.show(self.owner, target) {
                 self.show_pin(Some(pin))
             }
@@ -254,7 +412,7 @@ impl App {
                 return self.show_pin(Some(pin));
             }
             Action::Ocr => {
-                ocr::start(self.owner, &mut self.ocr, &b);
+                ocr::start(self.owner, &mut self.ocr, &b, a);
                 if self.ocr.is_none() {
                     return;
                 }
@@ -279,13 +437,11 @@ impl App {
             }
             return;
         }
-        let b = o.output();
-        drop(o);
-        let Some(b) = b else {
+        let Some(b) = o.finish() else {
             return warn("裁剪截图失败");
         };
         match mode {
-            Some(OCR) => ocr::start(self.owner, &mut self.ocr, &b),
+            Some(OCR) => ocr::start(self.owner, &mut self.ocr, &b, a),
             Some(SCROLL) => {
                 self.scroll = scroll::Scroll::new(a, &b, self.owner);
                 if self.scroll.is_none() {
@@ -347,7 +503,7 @@ impl App {
                 }
                 let result = if id <= 3 {
                     release_keys(h);
-                    next.register_keys(h)
+                    next.check_local_keys().and_then(|_| next.register_keys(h))
                 } else {
                     Ok(())
                 };
@@ -372,7 +528,7 @@ impl App {
                 self.paused = !self.paused;
                 self.configure_history();
             }
-            47 => {
+            53 => {
                 for v in &self.live {
                     v.pass(false)
                 }
@@ -382,7 +538,7 @@ impl App {
                     return;
                 };
                 if id == 48 && self.cfg.tool(OCR) {
-                    ocr::start(self.owner, &mut self.ocr, &p.bmp)
+                    ocr::start(self.owner, &mut self.ocr, &p.bmp, rect(p.h))
                 } else if id == 49 && self.cfg.tool(EDIT) && self.canvas.is_none() {
                     let a = rect(h);
                     let Some(b) = p.bmp.part(Area(0, 0, p.bmp.w, p.bmp.h)) else {
@@ -426,6 +582,29 @@ impl App {
             _ => (),
         }
     }
+    fn pin_command(&self, target: HWND, mode: Option<usize>) -> Option<u32> {
+        let command = match mode {
+            Some(OCR) => 48,
+            Some(EDIT) => 49,
+            _ => return None,
+        };
+        self.pins
+            .iter()
+            .any(|pin| pin.h == target)
+            .then_some(command)
+    }
+    unsafe fn capture_hotkey(&mut self, cmd: usize, target: HWND) {
+        let mode = cmd.checked_sub(40);
+        if let Some(overlay) = &mut self.overlay {
+            if let Some(action) = overlay.mode_hotkey(mode) {
+                self.capture_action(action);
+            }
+        } else if let Some(command) = self.pin_command(target, mode) {
+            self.command(target, command);
+        } else {
+            PostMessageW(self.owner, HOTKEY_CAPTURE, cmd, 0);
+        }
+    }
     unsafe fn event(&mut self, h: HWND, m: u32, w: usize, l: isize) {
         let close = m == WM_CLOSE || (m == WM_KEYDOWN && w == VK_ESCAPE as usize);
         if h == self.owner {
@@ -434,7 +613,7 @@ impl App {
                 WM_APP if l as u32 == WM_RBUTTONUP => {
                     let target = GetForegroundWindow();
                     let id = menu(h, &self.cfg, false, &self.bin, self.paused);
-                    if (40..=46).contains(&id) {
+                    if (40..=47).contains(&id) {
                         self.launch(id as usize - 40, target)
                     } else {
                         self.command(h, id)
@@ -451,22 +630,16 @@ impl App {
                             mouse::keyboard();
                         }
                     }
-                    40..=46 if STANDALONE.contains(&(w - 40)) => {
+                    40..=47 if STANDALONE.contains(&(w - 40)) => {
                         self.launch(w - 40, GetForegroundWindow())
                     }
-                    5 | 40..=46 => {
-                        if let Some(overlay) = &mut self.overlay {
-                            overlay.switch_mode(w.checked_sub(40));
-                        } else {
-                            PostMessageW(h, HOTKEY_CAPTURE, w, 0);
-                        }
-                    }
+                    5 | 40..=46 => self.capture_hotkey(w, GetForegroundWindow()),
                     10 => {
                         if !self.bin.is_empty()
                             && MessageBoxW(
                                 h,
                                 w!("确定清空贴片回收站？"),
-                                w!("DeskBox"),
+                                w!("DeskQube"),
                                 MB_YESNO | MB_DEFBUTTON2,
                             ) == IDYES
                         {
@@ -511,16 +684,11 @@ impl App {
         };
         ClientToScreen(h, &mut pt);
         let p = (pt.x, pt.y);
-        if m == WM_KEYDOWN
-            && l & (1 << 30) != 0
-            && (draw::tool_key(w as u16).is_some() || w == VK_O as usize)
-        {
-            return;
-        }
+        let repeat = m == WM_KEYDOWN && l & (1 << 30) != 0;
         if let Some(c) = self.canvas.as_mut().filter(|c| c.h == h) {
             if close {
                 self.canvas = None
-            } else if c.input(m, w, p) {
+            } else if !repeat && c.input(m, w, p) {
                 let canvas = self.canvas.take().unwrap();
                 if canvas.base.is_some() {
                     self.show_pin(canvas.finish())
@@ -529,7 +697,7 @@ impl App {
             return;
         }
         if let Some(i) = self.live.iter().position(|s| s.h == h) {
-            if m == WM_KEYDOWN && l & (1 << 30) != 0 {
+            if repeat {
                 return;
             }
             if close || self.live[i].input(m, w, p) {
@@ -546,15 +714,18 @@ impl App {
                 self.overlay = None;
                 return;
             }
-            if matches!(m, WM_SYSKEYDOWN | WM_KEYDOWN)
-                && w == VK_MENU as usize
-                && l & (1 << 30) == 0
-            {
-                o.toggle_lens();
-                return;
-            }
-            if m == WM_KEYDOWN && w != VK_TAB as usize {
-                if let Some(action) = o.shortcut(w as u16) {
+            if m == WM_KEYDOWN || (matches!(m, WM_SYSKEYUP | WM_KEYUP) && w == VK_MENU as usize) {
+                let key = if m == WM_KEYDOWN {
+                    o.alt_alone = w == VK_MENU as usize
+                        && GetKeyState(VK_CONTROL as i32) >= 0
+                        && GetKeyState(VK_SHIFT as i32) >= 0;
+                    keys::chord(w as u16)
+                } else if std::mem::take(&mut o.alt_alone) {
+                    VK_MENU as u32
+                } else {
+                    return;
+                };
+                if let Some(action) = o.shortcut(key, repeat) {
                     if o.target.is_some() && !o.locked() && GetCapture() != h {
                         o.lock();
                     }
@@ -568,17 +739,11 @@ impl App {
                 }
                 return;
             }
-            if m == WM_KEYDOWN && w == VK_TAB as usize {
-                if l & (1 << 30) == 0 {
-                    o.cycle();
-                }
-                return;
-            }
             if m == WM_LBUTTONDOWN && o.choose(p) {
                 return;
             }
             if o.mode() == Some(PICK) && m == WM_LBUTTONDOWN {
-                let rgb = GetPixel(o.screen.dc, p.0 - o.bounds.0, p.1 - o.bounds.1);
+                let rgb = GetPixel(o.screen().dc, p.0 - o.bounds.0, p.1 - o.bounds.1);
                 self.overlay = None;
                 if rgb == CLR_INVALID
                     || !bitmap::text(
@@ -614,22 +779,11 @@ impl App {
                 self.close_pin(i)
             } else if matches!(m, WM_COPY | WM_CUT) {
                 self.command(h, if m == WM_COPY { 31 } else { 32 });
-            } else if m == WM_KEYDOWN
-                && l & (1 << 30) == 0
-                && GetKeyState(VK_CONTROL as i32) < 0
-                && GetKeyState(VK_MENU as i32) >= 0
-            {
-                match w as u16 {
-                    VK_C => self.command(h, 31),
-                    VK_X => self.command(h, 32),
-                    VK_S => self.command(h, 33),
-                    VK_0 => self.command(h, 34),
-                    VK_R => self.command(h, 35),
-                    VK_H => self.command(h, 36),
-                    VK_J => self.command(h, 37),
-                    VK_O => self.command(h, 48),
-                    VK_E | VK_I => self.command(h, 49),
-                    _ => (),
+            } else if m == WM_KEYDOWN && !repeat {
+                if let Some(cmd) = keys::command(keys::Scope::Pin, w as u16) {
+                    if let Some(id) = (31..=37).find(|&id| keys::Cmd::pin(id) == cmd) {
+                        self.command(h, id);
+                    }
                 }
             } else if m == WM_RBUTTONUP {
                 self.command(h, menu(h, &self.cfg, true, &self.bin, self.paused))
@@ -717,13 +871,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
             | WM_CLIPBOARDUPDATE
             | SCROLL_END
             | WM_WTSSESSION_CHANGE
-    ) || (m == WM_SYSKEYDOWN && w == VK_MENU as usize)
+    ) || (m == WM_SYSKEYDOWN && !matches!(w as u16, VK_F4 | VK_SPACE))
         || m >= 0xc000
     {
         APP.with(|a| {
             if let Ok(mut state) = a.try_borrow_mut() {
                 if let Some(s) = state.as_mut() {
-                    s.event(h, m, w, l)
+                    s.event(h, if m == WM_SYSKEYDOWN { WM_KEYDOWN } else { m }, w, l)
                 }
             }
         });
@@ -786,7 +940,7 @@ unsafe fn run() {
             }
             let mut cfg = APP.with_borrow(|s| s.as_ref().unwrap().cfg.clone());
             release_keys(h);
-            memory::shortcut(h, false);
+            memory::shortcut(h, false, false);
             mouse::enable(h, 0);
             if cfg.dialog(h) {
                 APP.with_borrow_mut(|s| {
@@ -805,14 +959,40 @@ unsafe fn run() {
             }
             continue;
         }
+        if panel::ocr_result::translate(&msg) {
+            continue;
+        }
+        let search = APP.with_borrow(|a| a.as_ref().and_then(|s| s.search.as_ref().map(|s| s.h)));
+        if search.is_some_and(|d| {
+            (msg.hwnd == d || IsChild(d, msg.hwnd) != 0) && search::translate(d, &msg)
+        }) {
+            continue;
+        }
         let dialog = APP.with_borrow(|a| a.as_ref().and_then(|s| s.scroll.as_ref().map(|s| s.h)));
-        if dialog.is_some_and(|d| IsDialogMessageW(d, &msg) != 0) {
+        if dialog.is_some_and(|d| {
+            if (msg.hwnd == d || IsChild(d, msg.hwnd) != 0)
+                && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            {
+                let id = match keys::command(keys::Scope::Scroll, msg.wParam as u16) {
+                    Some(keys::Cmd::Shot(Action::Tool(10))) => 12,
+                    Some(keys::Cmd::Shot(Action::Pin)) => IDOK,
+                    _ => 0,
+                };
+                if id != 0 {
+                    if msg.lParam & (1 << 30) == 0 {
+                        SendMessageW(d, WM_COMMAND, id as usize, 0);
+                    }
+                    return true;
+                }
+            }
+            IsDialogMessageW(d, &msg) != 0
+        }) {
             continue;
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    memory::shortcut(h, false);
+    memory::shortcut(h, false, false);
     mouse::enable(h, 0);
     release_keys(h);
     WTSUnRegisterSessionNotification(h);
@@ -833,7 +1013,7 @@ unsafe fn run() {
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let lock = CreateMutexW(null_mut(), 0, w!("Local\\DeskBox"));
+        let lock = CreateMutexW(null_mut(), 0, w!("Local\\DeskQube"));
         if !lock.is_null() {
             if GetLastError() != ERROR_ALREADY_EXISTS {
                 run()

@@ -47,6 +47,29 @@ pub struct Scroll {
     last: Vec<u64>,
     pub h: HWND,
 }
+#[test]
+fn scroll_preview_preserves_pixels() {
+    unsafe {
+        let mut s = Scroll {
+            area: Area(0, 0, 96, 128),
+            pixels: vec![0x377cbd; 96 * 128],
+            undo: vec![],
+            rows: vec![],
+            last: vec![],
+            h: null_mut(),
+        };
+        s.h = CreateDialogParamW(
+            GetModuleHandleW(null()),
+            5 as _,
+            null_mut(),
+            Some(dialog),
+            &mut s as *mut _ as isize,
+        );
+        assert!(!s.h.is_null());
+        render::preview(s.h, "scroll");
+        assert_eq!(s.pixels, vec![0x377cbd; 96 * 128]);
+    }
+}
 impl Scroll {
     pub unsafe fn new(a: Area, b: &Bitmap, owner: HWND) -> Option<Box<Self>> {
         if a.2 < 16 || a.3 < 24 {
@@ -157,6 +180,9 @@ impl Drop for Scroll {
     }
 }
 unsafe extern "system" fn dialog(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    if let Some(result) = panel::utility(h, m, w, l) {
+        return result;
+    }
     if m == WM_INITDIALOG {
         SetWindowLongPtrW(h, GWLP_USERDATA, l as _);
         return 1;

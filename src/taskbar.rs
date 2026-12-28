@@ -119,6 +119,7 @@ impl Meter {
         }
         self.h = null_mut();
         if !on {
+            render::release();
             return;
         }
         SetTimer(owner, 5, if self.style.capsule { 3000 } else { 1000 }, None);
@@ -219,7 +220,7 @@ impl Meter {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-        let dark = panel::system_dark(w!("SystemUsesLightTheme"));
+        let dark = panel::preference_is_zero(w!("SystemUsesLightTheme"));
         let changed = self.dark != dark;
         self.dark = dark;
         if self.style.capsule {
@@ -331,6 +332,7 @@ impl Meter {
     pub unsafe fn dismiss(&mut self) {
         if let Some((h, _)) = self.toast.take() {
             DestroyWindow(h);
+            render::release();
         }
     }
     pub unsafe fn tick(&mut self, owner: HWND) {
@@ -346,7 +348,7 @@ impl Meter {
         if let Some((h, t)) = self.toast {
             if t.elapsed().as_millis() > 2400 {
                 self.dismiss();
-            } else if t.elapsed().as_millis() < 360 {
+            } else if t.elapsed().as_millis() < 360 && animations_enabled() {
                 let Area(x, y, _, _) = rect(h);
                 SetWindowPos(
                     h,
@@ -538,29 +540,51 @@ fn composite(
         }
     }
 }
-unsafe fn render(h: HWND, text: &str, dark: bool, style: &MeterStyle) {
-    let Area(_, _, w, hgt) = rect(h);
-    if w <= 0 || hgt <= 0 {
-        return;
+#[test]
+fn meter_text_and_transparency() {
+    unsafe {
+        for compact in [false, true] {
+            let style = MeterStyle {
+                compact,
+                ..MeterStyle::default()
+            };
+            let w = style.width();
+            let frame = Bitmap::from_pixels(w, &vec![0; (w * 40) as usize]).unwrap();
+            let label = if compact {
+                "100|82%|999K|2.3M"
+            } else {
+                "100|82%|999 KB/s|2.3 MB/s"
+            };
+            meter_mask(frame.dc, w, 40, label, &style);
+            let mut pixels = frame.pixels().unwrap();
+            let extra = style.extra();
+            for (a, b) in [
+                (27, 51),
+                (53, 83),
+                (106, 131),
+                (132, 163),
+                (174, 184),
+                (184, 216 + extra),
+                (218 + extra, 228 + extra),
+                (228 + extra, 263 + 2 * extra),
+            ] {
+                assert!(
+                    pixels
+                        .chunks_exact(w as usize)
+                        .any(|row| row[a as usize..b as usize].iter().any(|p| p & 255 > 80)),
+                    "missing {a}..{b}"
+                );
+            }
+            composite(&mut pixels, w as usize, 40, true, true, &style);
+            assert_eq!(pixels[0], 0);
+            assert!(pixels.iter().any(|p| p >> 24 > 150));
+            assert!(pixels
+                .iter()
+                .all(|&p| [0u32, 8, 16].iter().all(|s| ((p >> s) & 255) <= p >> 24)));
+        }
     }
-    let mut info: BITMAPINFO = zeroed();
-    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = w;
-    info.bmiHeader.biHeight = -hgt;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    let mut bits = null_mut();
-    let dc = CreateCompatibleDC(null_mut());
-    if dc.is_null() {
-        return;
-    }
-    let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if bmp.is_null() {
-        DeleteDC(dc);
-        return;
-    }
-    let old = SelectObject(dc, bmp);
-    PatBlt(dc, 0, 0, w, hgt, BLACKNESS);
+}
+unsafe fn meter_mask(dc: HDC, w: i32, hgt: i32, text: &str, style: &MeterStyle) {
     let extra = style.extra();
     let px = |n: i32| (n * w + style.width() / 2) / style.width();
     let make_font = |size, face| {
@@ -589,75 +613,96 @@ unsafe fn render(h: HWND, text: &str, dark: bool, style: &MeterStyle) {
     SetTextColor(dc, 0xffffff);
     SetBkMode(dc, TRANSPARENT as i32);
     let label = |x, end, s: &str| {
-        let mut r = RECT {
+        let r = RECT {
             left: px(x),
             top: 0,
             right: px(end),
             bottom: hgt,
         };
-        DrawTextW(
+        render::text(
             dc,
-            wide(s).as_ptr(),
-            -1,
-            &mut r,
+            s,
+            r,
             (if metrics { DT_LEFT } else { DT_CENTER }) | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
     };
-    let mut fields = text.split('|');
-    if let (Some(cpu), Some(mem), Some(down), Some(up)) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
-    {
-        let value = |x, end, s: &str| {
-            let (number, unit) = s.split_at(
-                s.find(|c: char| !c.is_ascii_digit() && c != '.')
-                    .unwrap_or(s.len()),
-            );
-            let mut size = SIZE { cx: 0, cy: 0 };
-            GetTextExtentPoint32W(dc, wide(number).as_ptr(), number.len() as i32, &mut size);
-            label(x, end, number);
-            SelectObject(dc, small);
-            SetTextColor(dc, 0xaaaaaa);
-            let mut r = RECT {
-                left: px(x) + size.cx,
-                top: px(2),
-                right: px(end),
-                bottom: hgt,
-            };
-            DrawTextW(
-                dc,
-                wide(unit).as_ptr(),
-                -1,
-                &mut r,
-                DT_SINGLELINE | DT_VCENTER,
-            );
-            SelectObject(dc, font);
-            SetTextColor(dc, 0xffffff);
-        };
-        label(27, 51, "CPU");
-        value(53, 83, &format!("{cpu}%"));
-        label(106, 131, "内存");
-        if mem == "--" {
-            label(132, 163, mem)
-        } else {
-            value(132, 163, mem)
-        }
-        SelectObject(dc, arrows);
-        label(174, 184, "↓");
-        label(218 + extra, 228 + extra, "↑");
-        SelectObject(dc, font);
-        value(184, 216 + extra, down);
+    render::batch(
+        dc,
+        RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: hgt,
+        },
+        Some(0),
+        || {
+            let mut fields = text.split('|');
+            if let (Some(cpu), Some(mem), Some(down), Some(up)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            {
+                let value = |x, end, s: &str| {
+                    let (number, unit) = s.split_at(
+                        s.find(|c: char| !c.is_ascii_digit() && c != '.')
+                            .unwrap_or(s.len()),
+                    );
+                    let mut size = SIZE { cx: 0, cy: 0 };
+                    GetTextExtentPoint32W(
+                        dc,
+                        wide(number).as_ptr(),
+                        number.len() as i32,
+                        &mut size,
+                    );
+                    label(x, end, number);
+                    SelectObject(dc, small);
+                    SetTextColor(dc, 0xaaaaaa);
+                    let r = RECT {
+                        left: px(x) + size.cx,
+                        top: px(2),
+                        right: px(end),
+                        bottom: hgt,
+                    };
+                    render::text(dc, unit, r, DT_SINGLELINE | DT_VCENTER);
+                    SelectObject(dc, font);
+                    SetTextColor(dc, 0xffffff);
+                };
+                label(27, 51, "CPU");
+                value(53, 83, &format!("{cpu}%"));
+                label(106, 131, "内存");
+                if mem == "--" {
+                    label(132, 163, mem)
+                } else {
+                    value(132, 163, mem)
+                }
+                SelectObject(dc, arrows);
+                label(174, 184, "↓");
+                label(218 + extra, 228 + extra, "↑");
+                SelectObject(dc, font);
+                value(184, 216 + extra, down);
 
-        value(228 + extra, 263 + 2 * extra, up);
-    } else {
-        label(9, style.width() - 9, text);
-    }
+                value(228 + extra, 263 + 2 * extra, up);
+            } else {
+                label(9, style.width() - 9, text);
+            }
+        },
+    );
     GdiFlush();
+    SelectObject(dc, previous);
+    DeleteObject(font);
+    DeleteObject(small);
+    DeleteObject(arrows);
+}
+unsafe fn render(h: HWND, text: &str, dark: bool, style: &MeterStyle) {
+    let Area(_, _, w, hgt) = rect(h);
+    let Some((bmp, bits)) = Bitmap::section(w, hgt, null_mut()) else {
+        return;
+    };
+    meter_mask(bmp.dc, w, hgt, text, style);
     composite(
         std::slice::from_raw_parts_mut(bits.cast(), w as usize * hgt as usize),
         w as usize,
         hgt as usize,
         dark,
-        metrics,
+        text.contains('|'),
         style,
     );
     let blend = BLENDFUNCTION {
@@ -671,17 +716,10 @@ unsafe fn render(h: HWND, text: &str, dark: bool, style: &MeterStyle) {
         null_mut(),
         null(),
         &SIZE { cx: w, cy: hgt },
-        dc,
+        bmp.dc,
         &POINT { x: 0, y: 0 },
         0,
         &blend,
         ULW_ALPHA,
     );
-    SelectObject(dc, previous);
-    DeleteObject(font);
-    DeleteObject(small);
-    DeleteObject(arrows);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
 }

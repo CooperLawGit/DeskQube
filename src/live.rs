@@ -142,9 +142,11 @@ impl Live {
                     }
                 }
             }
-            WM_KEYDOWN if w == VK_G as usize && GetKeyState(VK_CONTROL as i32) < 0 => {
-                self.toggle_video()
-            }
+            WM_KEYDOWN => match keys::command(keys::Scope::Live, w as u16) {
+                Some(keys::Cmd::Live(3)) => self.toggle_video(),
+                Some(keys::Cmd::Live(1)) => self.pass(true),
+                _ => (),
+            },
             WM_MOUSEWHEEL => {
                 let d = ((w >> 16) as i16).signum() as i32;
                 if w & 4 != 0 {
@@ -158,21 +160,18 @@ impl Live {
                     }
                 }
             }
-            WM_KEYDOWN if w == VK_P as usize && GetKeyState(VK_CONTROL as i32) < 0 => {
-                self.pass(true)
-            }
             WM_RBUTTONUP => {
                 let menu = CreatePopupMenu();
                 item(
                     menu,
                     3,
-                    "增强捕获（窗口被遮挡）\tCtrl+G",
+                    &keys::menu(keys::Cmd::Live(3)),
                     self.video.is_some(),
                 );
                 item(menu, 4, "最小化或切换标签时怎么办？", false);
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                item(menu, 1, "鼠标穿透（托盘恢复）\tCtrl+P", false);
-                item(menu, 2, "关闭动态贴片\tEsc", false);
+                item(menu, 1, &keys::menu(keys::Cmd::Live(1)), false);
+                item(menu, 2, "关闭\tEsc", false);
                 let result = TrackPopupMenu(menu, TPM_RETURNCMD, p.0, p.1, 0, self.h, null());
                 DestroyMenu(menu);
                 if result == 1 {

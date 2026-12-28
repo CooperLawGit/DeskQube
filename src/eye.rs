@@ -8,6 +8,42 @@ pub struct Eye {
     automatic: bool,
     locked: bool,
 }
+#[test]
+fn eye_countdown_card() {
+    unsafe {
+        let h = CreateWindowExW(
+            0,
+            w!("Static"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            860,
+            430,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!h.is_null());
+        let eye = Eye {
+            h,
+            until: Some(Instant::now() + Duration::from_secs(20)),
+            ..Default::default()
+        };
+        let bmp = Bitmap::from_pixels(860, &vec![0; 860 * 430]).unwrap();
+        eye.paint(bmp.dc, &Settings::default());
+        let pixels = bmp.pixels().unwrap();
+        assert_eq!(pixels[0] & 0xffffff, 0);
+        assert!(pixels.iter().filter(|&&p| p & 0xffffff == 0xffffff).count() > 100);
+        if let Some(folder) = std::env::var_os("DESKQUBE_PREVIEW") {
+            let _graphics = GraphicsRuntime::start().unwrap();
+            let path = std::path::PathBuf::from(folder).join("DeskQube-eye.png");
+            assert!(bmp.save(path.to_str().unwrap()));
+        }
+        DestroyWindow(h);
+    }
+}
 impl Eye {
     pub unsafe fn reset(&mut self, owner: HWND, c: &Settings) {
         KillTimer(owner, 1);
@@ -16,6 +52,7 @@ impl Eye {
         }
         if !self.h.is_null() {
             DestroyWindow(self.h);
+            render::release();
             self.h = null_mut()
         }
         self.background = None;
@@ -121,18 +158,36 @@ impl Eye {
         let old = SelectObject(dc, font);
         SetTextColor(dc, 0xffffff);
         SetBkColor(dc, 0x382920);
+        let width = (w - 64).clamp(1, 800);
         let mut r = RECT {
-            left: 20,
-            top: h / 2 - 100,
-            right: w - 20,
-            bottom: h,
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: 0,
         };
         DrawTextW(
             dc,
             wide(&text).as_ptr(),
             -1,
             &mut r,
-            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        let height = (r.bottom + 12).min((h - 56).max(1));
+        r = RECT {
+            left: (w - width) / 2,
+            top: (h - height) / 2,
+            right: (w + width) / 2,
+            bottom: (h + height) / 2,
+        };
+        let mut card = r;
+        InflateRect(&mut card, 20, 16);
+        panel::block(dc, card, 0x382920, 0x574538, 28);
+        SetBkMode(dc, TRANSPARENT as i32);
+        render::text(
+            dc,
+            &text,
+            r,
+            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_VCENTER,
         );
         SelectObject(dc, old);
         DeleteObject(font);

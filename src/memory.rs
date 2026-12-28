@@ -117,16 +117,138 @@ impl CtrlTap {
         false
     }
 }
+#[test]
+#[ignore = "briefly install and remove the real shared keyboard hook"]
+fn shared_shortcut_hook_is_released() {
+    unsafe {
+        let h = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!h.is_null());
+        shortcut(h, false, true);
+        let hook = HOOK.get();
+        assert!(!hook.is_null());
+        shortcut(h, true, true);
+        assert_eq!(HOOK.get(), hook);
+        assert!(DOUBLE_CTRL.get() && WIN_SEARCH.get());
+        post_search();
+        let mut msg = zeroed();
+        assert_ne!(
+            PeekMessageW(&mut msg, h, WM_HOTKEY, WM_HOTKEY, PM_REMOVE),
+            0
+        );
+        let mut cfg = Settings::default();
+        cfg.0["Search"]["Enabled"] = serde_json::json!(true);
+        assert!(cfg.matches_hotkey(msg.wParam, msg.lParam));
+        shortcut(h, true, false);
+        assert_eq!(HOOK.get(), hook);
+        assert!(!WIN_SEARCH.get());
+        shortcut(h, false, false);
+        assert!(HOOK.get().is_null());
+        DestroyWindow(h);
+    }
+}
+
+#[test]
+fn only_win_f_is_consumed() {
+    let mut state = None;
+    for flags in [
+        0,
+        MOD_CONTROL,
+        MOD_WIN | MOD_ALT,
+        MOD_WIN | MOD_SHIFT,
+        MOD_WIN | MOD_CONTROL,
+    ] {
+        assert_eq!(search_event(&mut state, true, flags), None);
+        assert_eq!(search_event(&mut state, true, MOD_WIN), None);
+        assert_eq!(search_event(&mut state, false, 0), None);
+    }
+    assert_eq!(search_event(&mut state, true, MOD_WIN), Some(true));
+    assert_eq!(search_event(&mut state, true, MOD_WIN), Some(false));
+    assert_eq!(search_event(&mut state, true, 0), Some(false));
+    assert_eq!(search_event(&mut state, false, 0), Some(false));
+    assert_eq!(search_event(&mut state, false, 0), None);
+    assert_eq!(search_event(&mut state, true, MOD_WIN), Some(true));
+}
+// Latch the initial chord until F is released. Only the first captured down opens search.
+fn search_event(held: &mut Option<bool>, down: bool, modifiers: u32) -> Option<bool> {
+    if !down {
+        return held.take().unwrap_or(false).then_some(false);
+    }
+    let first = held.is_none();
+    held.get_or_insert(modifiers == MOD_WIN).then_some(first)
+}
 thread_local! {
+ static HOOK:std::cell::Cell<HHOOK>=const{std::cell::Cell::new(null_mut())};
  static TAP:RefCell<CtrlTap>=RefCell::default();
  static OWNER:std::cell::Cell<HWND>=const{std::cell::Cell::new(null_mut())};
+ static DOUBLE_CTRL:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+ static WIN_SEARCH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+ static HELD_F:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};
 }
 pub fn cancel_tap() {
     TAP.replace(CtrlTap::default());
 }
+unsafe fn post_search() {
+    PostMessageW(
+        OWNER.get(),
+        WM_HOTKEY,
+        47,
+        ((VK_F as isize) << 16) | MOD_WIN as isize,
+    );
+}
 unsafe extern "system" fn keyboard(code: i32, w: usize, l: isize) -> isize {
     if code == HC_ACTION as i32 {
         let k = &*(l as *const KBDLLHOOKSTRUCT);
+        if WIN_SEARCH.get() && k.vkCode == VK_F as u32 && k.flags & LLKHF_INJECTED == 0 {
+            let down = k.flags & LLKHF_UP == 0;
+            let mut held = HELD_F.get();
+            let mut flags = 0;
+            if down && held.is_none() {
+                for (key, mask) in [
+                    (VK_LWIN, MOD_WIN),
+                    (VK_RWIN, MOD_WIN),
+                    (VK_CONTROL, MOD_CONTROL),
+                    (VK_MENU, MOD_ALT),
+                    (VK_SHIFT, MOD_SHIFT),
+                ] {
+                    if GetAsyncKeyState(key as i32) < 0 {
+                        flags |= mask;
+                    }
+                }
+            }
+            let action = search_event(&mut held, down, flags);
+            HELD_F.set(held);
+            if let Some(first) = action {
+                if first {
+                    cancel_tap();
+                    // An unassigned virtual key prevents the remaining Win-up opening Start.
+                    let mut mask: [INPUT; 2] = zeroed();
+                    for input in &mut mask {
+                        input.r#type = INPUT_KEYBOARD;
+                        input.Anonymous.ki.wVk = 0xe8;
+                    }
+                    mask[1].Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
+                    SendInput(2, mask.as_ptr(), size_of::<INPUT>() as i32);
+                    post_search();
+                }
+                return 1;
+            }
+        }
+        if !DOUBLE_CTRL.get() {
+            return CallNextHookEx(null_mut(), code, w, l);
+        }
         let key = if !matches!(k.vkCode, 162 | 163)
             || k.flags & LLKHF_INJECTED != 0
             || [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
@@ -143,17 +265,21 @@ unsafe extern "system" fn keyboard(code: i32, w: usize, l: isize) -> isize {
     }
     CallNextHookEx(null_mut(), code, w, l)
 }
-pub unsafe fn shortcut(owner: HWND, on: bool) {
-    thread_local! {static HOOK:std::cell::Cell<HHOOK>=const{std::cell::Cell::new(null_mut())};}
-    if on == !HOOK.get().is_null() {
-        return;
+pub unsafe fn shortcut(owner: HWND, double_ctrl: bool, win_search: bool) {
+    let on = double_ctrl || win_search;
+    DOUBLE_CTRL.set(double_ctrl);
+    if WIN_SEARCH.replace(win_search) != win_search {
+        HELD_F.set((win_search && GetAsyncKeyState(VK_F as i32) < 0).then_some(false));
     }
     cancel_tap();
     OWNER.set(owner);
+    if on == !HOOK.get().is_null() {
+        return;
+    }
     if on {
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), GetModuleHandleW(null()), 0);
         if hook.is_null() {
-            warn("无法启用双击 Ctrl，请使用托盘菜单清理。");
+            warn("无法启用键盘监听，Win + F 或双击 Ctrl 无法工作。请从托盘打开功能或在设置中更换快捷键。");
         }
         HOOK.set(hook);
     } else {
