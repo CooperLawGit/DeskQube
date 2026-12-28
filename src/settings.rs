@@ -33,17 +33,12 @@ unsafe fn show_tab(h: HWND, tab: i32) {
         }
         c = GetWindow(c, GW_HWNDNEXT);
     }
-    if tab == 105 {
-        selection_mode(h)
-    }
-    if tab == 108 {
-        shortcut_mode(h)
-    }
-    if tab == 102 {
-        search_mode(h);
-    }
-    if tab == 103 {
-        shortcuts::refresh(h, false);
+    match tab {
+        102 => search_mode(h),
+        103 => shortcuts::refresh(h, false),
+        105 => selection_mode(h),
+        108 => shortcut_mode(h),
+        _ => (),
     }
     SetFocus(GetDlgItem(h, tab));
     RedrawWindow(
@@ -62,7 +57,7 @@ impl Default for Settings {
         "Performance":{"Capsule":false,"LabelColor":"color","ValueColor":"single","LabelRgb":"#46CFF4","ValueRgb":"#FFFFFF","Format":"compact","FontSize":11,"FontBold":true,"Font":"Microsoft YaHei UI","Opacity":100,"Offset":0,"Left":false},
         "Modules":{"ScreenshotEnabled":true,"MouseSelectionEnabled":true,"EyeCareEnabled":true,"MemoryCleanupEnabled":false},
         "Selection":{"HotKeyData":131078},
-        "Screenshot":{"HotKeyEnabled":true,"HotKeyData":131264,"ShortcutDefaultsVersion":2,"TopMost":true,"SaveDirectory":null,"ToolbarKey":"Space"},
+        "Screenshot":{"HotKeyEnabled":true,"HotKeyData":131264,"ShortcutDefaultsApplied":true,"ShortcutDefaultsVersion":2,"TopMost":true,"SaveDirectory":null,"ToolbarKey":"Space"},
         "EyeCare":{"WorkMinutes":20,"BreakSeconds":20,"ScreenScope":0,"Tips":"看看 20 英尺（约 6 米）外，放松眼睛。","BackgroundMediaPath":null}
         });
         for (key, _, _, default) in keys::ALL {
@@ -74,10 +69,9 @@ impl Default for Settings {
         for &(_, section, _, _) in &HOTKEYS[3..] {
             v[section]["HotKeyData"] = json!(0);
         }
-        for (i, key) in DEFAULT_KEYS {
-            v[TOOLS[i].0]["HotKeyData"] = json!(key);
+        for (i, key, _) in DEFAULT_KEYS {
+            v[TOOLS[i].0]["HotKeyData"] = key.into();
         }
-        v["Screenshot"]["ShortcutDefaultsApplied"] = json!(true);
         v["Picker"]["Format"] = json!(0);
         v["History"]["Limit"] = json!(50);
         v["History"]["Text"] = json!(true);
@@ -114,22 +108,15 @@ const TOOLBAR_KEYS: [(&str, u16); 3] = [
 ];
 pub const STANDALONE: [usize; 3] = [PEN, HISTORY, SEARCH];
 const WIN_F: u32 = 0x80000 | VK_F as u32;
-const DEFAULT_KEYS: [(usize, u32); 7] = [
-    (EDIT, 0x20031),
-    (SCROLL, 0x20032),
-    (LIVE, 0x20033),
-    (OCR, 0x20045),
-    (PICK, 0x20051),
-    (HISTORY, 0x3005a),
-    (SEARCH, WIN_F),
-];
-const OLD_DEFAULT_KEYS: [(usize, u32); 6] = [
-    (EDIT, 0x60034),
-    (SCROLL, 0x60032),
-    (LIVE, 0x60033),
-    (OCR, 0x60035),
-    (PICK, 0x60036),
-    (HISTORY, 0x60056),
+// Tool, default binding and the value to replace only in unversioned defaults.
+const DEFAULT_KEYS: [(usize, u32, u32); 7] = [
+    (EDIT, 0x20031, 0x60034),
+    (SCROLL, 0x20032, 0x60032),
+    (LIVE, 0x20033, 0x60033),
+    (OCR, 0x20045, 0x60035),
+    (PICK, 0x20051, 0x60036),
+    (HISTORY, 0x3005a, 0x60056),
+    (SEARCH, WIN_F, 0x60046),
 ];
 // Dialog control, settings section, conflict label, WM_HOTKEY / tray command.
 const HOTKEYS: [(i32, &str, &str, u32); 22] = [
@@ -426,18 +413,25 @@ impl Settings {
     }
     fn from_value(mut v: Value) -> io::Result<Self> {
         let err = || io::Error::other("配置格式错误");
-        let defaults = Self::default();
         if !v.is_object() {
             return Err(err());
         }
-        // Older versions stored zero even for modes without a shortcut editor.
-        let old_search =
-            v["Search"]["HotKeyVersion"].is_null() && v["Search"]["HotKeyData"] == 0x60046;
-        let search_key_set = !v["Search"]["HotKeyData"].is_null();
-        let migrate = v["Screenshot"]["ShortcutDefaultsApplied"].is_null();
+        let search_unversioned = v["Search"]["HotKeyVersion"].is_null();
         let upgrade = v["Screenshot"]["ShortcutDefaultsApplied"] == true
             && v["Screenshot"]["ShortcutDefaultsVersion"].is_null();
-        let old_keys = HOTKEYS.map(|(_, name, _, _)| v[name]["HotKeyData"].as_u64().unwrap_or(0));
+        let mut defaults = Self::default();
+        if v["Screenshot"]["ShortcutDefaultsApplied"].is_null() {
+            let assigned = HOTKEYS.map(|(_, section, _, _)| v[section]["HotKeyData"].as_u64());
+            for (i, key, _) in DEFAULT_KEYS {
+                let name = TOOLS[i].0;
+                if i != SEARCH && v[name]["HotKeyData"].as_u64() == Some(0) {
+                    v[name]["HotKeyData"] = Value::Null;
+                }
+                if assigned.contains(&Some(key.into())) {
+                    defaults.0[name]["HotKeyData"] = 0.into();
+                }
+            }
+        }
         for (section, fields) in defaults.0.as_object().unwrap() {
             if v[section].is_null() {
                 v[section] = json!({});
@@ -459,43 +453,19 @@ impl Settings {
                 }
             }
         }
-        if migrate {
-            for (i, key) in DEFAULT_KEYS {
-                if i == SEARCH && search_key_set {
-                    continue;
-                }
-                let name = TOOLS[i].0;
-                let old = HOTKEYS
-                    .iter()
-                    .position(|(_, section, _, _)| *section == name)
-                    .and_then(|n| old_keys.get(n))
-                    .copied()
-                    .unwrap_or_default();
-                if old == 0 {
-                    v[name]["HotKeyData"] = json!(if old_keys.contains(&(key as u64)) {
-                        0
-                    } else {
-                        key
-                    });
-                }
-            }
+        if upgrade && v["Screenshot"]["HotKeyData"] == 0x20031 {
+            v["Screenshot"]["HotKeyData"] = defaults.0["Screenshot"]["HotKeyData"].clone();
         }
-        if upgrade {
-            if v["Screenshot"]["HotKeyData"].as_u64() == Some(0x20031) {
-                v["Screenshot"]["HotKeyData"] = json!(0x200c0);
+        for (i, key, prior) in DEFAULT_KEYS {
+            let binding = &mut v[TOOLS[i].0]["HotKeyData"];
+            let use_default = if i == SEARCH {
+                search_unversioned
+            } else {
+                upgrade
+            };
+            if use_default && binding == prior {
+                *binding = key.into();
             }
-            for (i, old) in OLD_DEFAULT_KEYS {
-                let name = TOOLS[i].0;
-                if v[name]["HotKeyData"].as_u64() == Some(old as u64) {
-                    if let Some((_, key)) = DEFAULT_KEYS.iter().find(|(n, _)| *n == i) {
-                        v[name]["HotKeyData"] = json!(key);
-                    }
-                }
-            }
-            v["Screenshot"]["ShortcutDefaultsVersion"] = json!(2);
-        }
-        if old_search {
-            v["Search"]["HotKeyData"] = json!(WIN_F);
         }
         let cfg = Self(v);
         if !cfg.valid() {
@@ -956,7 +926,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
         230..=236 if w >> 16 == 0 => {
             SendDlgItemMessageW(h, w as i32 - 120, BM_CLICK, 0, 0);
         }
-        143..=145 if w >> 16 == 0 => update::action(h, w),
+        143 | 144 if w >> 16 == 0 => update::action(h, w),
         10 | 30 | 32 | 110..=117 | 214 | 215 => enable_tools(h),
         46 | 47 | 37 => shortcut_mode(h),
         31 | 94..=97 => selection_mode(h),
@@ -1168,6 +1138,39 @@ fn search_hotkey_round_trip() {
     cfg.0["Search"]["HotKeyData"] = json!(0x60046);
     cfg.0["OpenSettings"]["HotKeyData"] = json!(0x60046);
     assert!(cfg.keys().unwrap_err().contains("快捷搜索"));
+}
+
+#[test]
+fn explicit_shortcuts_and_conflicts_survive_defaults() {
+    let mut cfg = Settings::default();
+    cfg.0["Annotate"]["HotKeyData"] = json!(0);
+    cfg.0["OpenSettings"]["HotKeyData"] = json!(0x20031);
+    assert_eq!(Settings::from_value(cfg.0.clone()).unwrap().0, cfg.0);
+    let initial = json!({"OpenSettings":{"HotKeyData":0x20031},"Ocr":{"HotKeyData":0x3004b},"Search":{"HotKeyData":0}});
+    let cfg = Settings::from_value(initial).unwrap();
+    assert_eq!(cfg.0["Annotate"]["HotKeyData"], 0);
+    assert_eq!(cfg.0["Ocr"]["HotKeyData"], 0x3004b);
+    assert_eq!(cfg.0["Search"]["HotKeyData"], 0);
+    assert_eq!(Settings::from_value(cfg.0.clone()).unwrap().0, cfg.0);
+    let keys = json!({
+        "Screenshot":{"ShortcutDefaultsApplied":true,"HotKeyData":0x20031},
+        "Annotate":{"HotKeyData":0x60034},"Ocr":{"HotKeyData":0x3004b},
+        "Live":{"HotKeyData":0},"Search":{"HotKeyData":0}
+    });
+    let cfg = Settings::from_value(keys).unwrap();
+    assert_eq!(cfg.0["Screenshot"]["HotKeyData"], 0x200c0);
+    assert_eq!(cfg.0["Annotate"]["HotKeyData"], 0x20031);
+    assert_eq!(cfg.0["Live"]["HotKeyData"], 0);
+    assert_eq!(cfg.0["Ocr"]["HotKeyData"], 0x3004b);
+    assert_eq!(cfg.0["Search"]["HotKeyData"], 0);
+    assert_eq!(Settings::from_value(cfg.0.clone()).unwrap().0, cfg.0);
+    for invalid in [
+        r#"{"Ocr":4}"#,
+        r#"{"Live":{"HotKeyData":"0"}}"#,
+        r#"{"Screenshot":{"HotKeyData":[]}}"#,
+    ] {
+        assert!(Settings::parse(invalid).is_err());
+    }
 }
 
 #[test]
@@ -1434,6 +1437,8 @@ fn search_settings_page() {
             SendDlgItemMessageW(h, tab, BM_CLICK, 0, 0);
             assert_ne!(IsDlgButtonChecked(h, tab), 0);
             assert_eq!(visible(240) && visible(250), tab == 103);
+            assert_eq!(visible(143) && visible(144), tab == 109);
+            assert!(GetDlgItem(h, 145).is_null());
             if tab == 103 {
                 let click = |id| SendDlgItemMessageW(h, id, BM_CLICK, 0, 0);
                 let record = |key: u16| {
@@ -1528,7 +1533,7 @@ fn matches_legacy_startup(command: &[u16], exe: &Path) -> bool {
 }
 
 unsafe fn legacy_startup() -> bool {
-    // Only manage in-place upgrades. Other applications also use the DeskBox name.
+    // A shared registry value name alone does not identify this executable.
     let mut data = [0u16; 261];
     let mut bytes = size_of::<[u16; 261]>() as u32;
     RegGetValueW(
@@ -1563,7 +1568,7 @@ pub unsafe fn toggle_startup() {
     let legacy = legacy_startup();
     let status = if current || legacy {
         if legacy && RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, LEGACY) != 0 {
-            return warn("无法关闭旧版开机自启");
+            return warn("无法关闭开机自启");
         }
         if !current {
             return;

@@ -387,6 +387,8 @@ impl App {
             _ => (),
         }
         let Some(a) = o.target else { return };
+        // A cancelled dialog or failed export keeps the selection available for retry.
+        o.suspend_hold();
         if action == Action::Ocr && self.ocr.is_some() {
             return warn("正在识别上一张图片。");
         }
@@ -396,7 +398,18 @@ impl App {
         } else {
             None
         };
-        let Some(b) = o.output() else {
+        let pin = o
+            .source_pin
+            .and_then(|h| self.pins.iter_mut().find(|p| p.h == h));
+        if o.source_pin.is_some() && (pin.is_none() || (action == Action::Pin && o.unmarked())) {
+            self.overlay = None;
+            return;
+        }
+        let output = match &pin {
+            Some(p) => o.pin_output(&p.bmp),
+            None => o.output(),
+        };
+        let Some(b) = output else {
             return warn("无法裁剪图片，已保留选区。");
         };
         match action {
@@ -405,6 +418,13 @@ impl App {
                 return warn("保存失败，已保留选区。")
             }
             Action::Pin => {
+                if let Some(original) = pin {
+                    original.bmp = b;
+                    InvalidateRect(original.h, null(), 0);
+                    self.overlay = None;
+                    SetForegroundWindow(original.h);
+                    return;
+                }
                 let Some(pin) = Pin::new(b, a.0, a.1) else {
                     return warn("创建贴片失败，已保留选区。");
                 };
@@ -714,6 +734,39 @@ impl App {
                 self.overlay = None;
                 return;
             }
+            if let Some(pin) = o.source_pin.filter(|_| {
+                matches!(m, WM_KEYDOWN | WM_MOUSEWHEEL)
+                    && o.unmarked()
+                    && self.cfg.toolbar_key().1 != VK_SPACE
+            }) {
+                let command = (m == WM_KEYDOWN && !repeat)
+                    .then(|| keys::command(keys::Scope::Pin, w as u16))
+                    .flatten();
+                if command.is_some() || (m == WM_MOUSEWHEEL && w & 8 != 0) {
+                    self.overlay = None;
+                    SetForegroundWindow(pin);
+                    return self.event(pin, m, w, l);
+                }
+            }
+            if m == WM_KILLFOCUS {
+                o.suspend_hold();
+                return;
+            }
+            if m == WM_TIMER {
+                o.hint_timer(w);
+                return;
+            }
+            if matches!(m, WM_KEYUP | WM_SYSKEYUP) && o.release_mode_key(w as u16) {
+                return;
+            }
+            if matches!(m, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYUP) && o.is_toolbar_key(w as u16) {
+                if !repeat {
+                    if let Some(action) = o.toolbar_key(w as u16, m == WM_KEYDOWN) {
+                        self.capture_action(action)
+                    }
+                }
+                return;
+            }
             if m == WM_KEYDOWN || (matches!(m, WM_SYSKEYUP | WM_KEYUP) && w == VK_MENU as usize) {
                 let key = if m == WM_KEYDOWN {
                     o.alt_alone = w == VK_MENU as usize
@@ -739,8 +792,14 @@ impl App {
                 }
                 return;
             }
-            if m == WM_LBUTTONDOWN && o.choose(p) {
-                return;
+            if m == WM_LBUTTONDOWN {
+                if o.choose(p) {
+                    return;
+                }
+                let key = self.cfg.toolbar_key().1;
+                if GetKeyState(key as i32) < 0 {
+                    o.toolbar_key(key, true);
+                }
             }
             if o.mode() == Some(PICK) && m == WM_LBUTTONDOWN {
                 let rgb = GetPixel(o.screen().dc, p.0 - o.bounds.0, p.1 - o.bounds.1);
@@ -775,11 +834,31 @@ impl App {
             return;
         }
         if let Some(i) = self.pins.iter().position(|p| p.h == h) {
+            if repeat {
+                return;
+            }
+            let open = self.pins[i].wants_editor(m, w, &self.cfg);
+            if let Some(o) = self.overlay.as_mut().filter(|o| o.source_pin == Some(h)) {
+                if matches!(m, WM_KEYUP | WM_SYSKEYUP) {
+                    if let Some(a) = o.toolbar_key(w as u16, false) {
+                        self.capture_action(a)
+                    }
+                }
+                return;
+            }
             if close {
                 self.close_pin(i)
             } else if matches!(m, WM_COPY | WM_CUT) {
                 self.command(h, if m == WM_COPY { 31 } else { 32 });
-            } else if m == WM_KEYDOWN && !repeat {
+            } else if open && self.can_draw() {
+                let Some(editor) = Overlay::for_pin(&self.cfg, &self.pins[i]) else {
+                    return warn("无法打开贴片标注。");
+                };
+                let window = editor.h;
+                self.overlay = Some(editor);
+                ShowWindow(window, SW_SHOW);
+                SetForegroundWindow(window);
+            } else if m == WM_KEYDOWN {
                 if let Some(cmd) = keys::command(keys::Scope::Pin, w as u16) {
                     if let Some(id) = (31..=37).find(|&id| keys::Cmd::pin(id) == cmd) {
                         self.command(h, id);
@@ -796,7 +875,13 @@ impl App {
         if let Some(c) = self.canvas.as_ref().filter(|c| c.owns(h)) {
             c.paint(h, dc)
         } else if let Some(o) = self.overlay.as_ref().filter(|o| o.h == h) {
-            o.paint(dc)
+            if let Some(pin) = o.source_pin {
+                if let Some(p) = self.pins.iter().find(|p| p.h == pin) {
+                    o.paint_pin(dc, &p.bmp)
+                }
+            } else {
+                o.paint(dc)
+            }
         } else if self.eye.h == h {
             self.eye.paint(dc, &self.cfg)
         } else if let Some(p) = self.pins.iter().find(|p| p.h == h) {
@@ -858,6 +943,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
             | WM_KEYDOWN
             | WM_KEYUP
             | WM_SYSKEYUP
+            | WM_KILLFOCUS
             | WM_CANCELMODE
             | WM_CAPTURECHANGED
             | WM_COPY

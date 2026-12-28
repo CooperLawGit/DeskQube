@@ -7,7 +7,6 @@ pub unsafe fn action(h: HWND, id: usize) {
             "https://github.com/CooperLawGit/DeskQube/releases/latest/download/DeskQube-x32.exe"
         }
         144 => "https://github.com/CooperLawGit/DeskQube/releases/latest/download/DeskQube-x64.exe",
-        145 => "https://github.com/CooperLawGit/DeskQube/releases",
         _ => return,
     };
     if ShellExecuteW(

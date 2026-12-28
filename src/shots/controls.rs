@@ -22,6 +22,7 @@ const BUTTONS: &[(Action, &str)] = &[
     (Tool(6), "\u{e80a}"),
     (Tool(5), "\u{e8d2}"),
     (Tool(7), ""),
+    (Tool(15), "\u{e712}"),
     (Tool(10), "\u{e7a7}"),
     (Pin, "\u{e718}"),
     (Ocr, ""),
@@ -47,20 +48,53 @@ unsafe fn caption(dc: HDC, r: RECT, s: &str, color: u32) {
     );
 }
 impl Overlay {
+    pub(super) fn quick(&self) -> bool {
+        self.toolbar.quick != QuickEdit::Off
+    }
+    fn busy(&self) -> bool {
+        self.start.is_some() || self.editor.as_ref().is_some_and(|c| c.drawing)
+    }
     fn buttons(&self) -> impl Iterator<Item = &'static (Action, &'static str)> + '_ {
-        BUTTONS.iter().filter(|(cmd, _)| match cmd {
-            Tool(_) => self.toolbar.tools.contains(&EDIT),
-            Ocr => self.toolbar.tools.contains(&OCR),
-            _ => true,
+        let quick = self.quick();
+        let tools = quick || self.toolbar.slot(Some(EDIT)).is_some();
+        let ocr = self.toolbar.slot(Some(OCR)).is_some();
+        BUTTONS.iter().filter(move |(cmd, _)| {
+            if quick {
+                if !self.locked() && !matches!(cmd, Tool(1..=7 | 14 | 15)) {
+                    return false;
+                }
+                if !self.toolbar.more {
+                    return matches!(cmd, Tool(1..=4 | 6 | 8 | 10 | 15));
+                }
+            }
+            match cmd {
+                Tool(15) => quick,
+                Tool(_) => tools,
+                Ocr => ocr,
+                _ => true,
+            }
         })
     }
-    fn strip(&self) -> Area {
-        let Area(x, y, w, h) = self.target.unwrap();
+    pub(super) fn strip(&self) -> Area {
         let Area(l, t, mw, mh) = self.monitor;
-        let count = self.buttons().count() as i32;
-        let unit = self.toolbar.px(42).min((mw - 16) / count).max(1);
+        let Area(x, y, w, h) = if self.quick() && !self.locked() && self.start.is_none() {
+            Area(l, t + mh, mw, 0)
+        } else {
+            self.target.unwrap_or(Area(l, t + mh, mw, 0))
+        };
+        let count = self.buttons().count() as i32 + if self.quick() { 3 } else { 0 };
+        let unit = self
+            .toolbar
+            .px(if self.quick() { 36 } else { 42 })
+            .min((mw - 16) / count)
+            .max(1);
         let width = unit * count;
-        let left = (x + w - width).clamp(l + 8, (l + mw - width - 8).max(l + 8));
+        let left = if self.quick() {
+            x + (w - width) / 2
+        } else {
+            x + w - width
+        }
+        .clamp(l + 8, (l + mw - width - 8).max(l + 8));
         let top = if y + h + unit + 14 <= t + mh {
             y + h + 10
         } else if y - unit - 10 >= t {
@@ -70,35 +104,107 @@ impl Overlay {
         };
         Area(left, top, width, unit)
     }
-    fn slot(&self, a: Area, p: Point) -> Option<usize> {
+    pub(super) fn slot(a: Area, p: Point) -> Option<usize> {
         if !a.contains(p) {
             return None;
         }
         Some(((p.0 - a.0) / a.3) as usize)
     }
-    fn button(&self, p: Point) -> Option<Action> {
-        self.buttons().nth(self.slot(self.strip(), p)?).map(|v| v.0)
+    fn button(&self, strip: Area, p: Point) -> Option<Action> {
+        self.buttons().nth(Self::slot(strip, p)?).map(|v| v.0)
     }
     pub fn locked(&self) -> bool {
         self.editor.is_some()
     }
-    pub unsafe fn wants_editor(&self) -> bool {
-        match self.mode() {
-            Some(EDIT) => true,
-            None => GetKeyState(self.toolbar.key.1 as i32) < 0,
-            _ => false,
+    pub fn wants_editor(&self) -> bool {
+        self.mode() == Some(EDIT) || (self.mode().is_none() && self.quick())
+    }
+    pub fn is_toolbar_key(&self, vk: u16) -> bool {
+        vk == self.toolbar.key.1 && self.mode().is_none() && (!self.locked() || self.quick())
+    }
+    pub unsafe fn suspend_hold(&mut self) {
+        if self.toolbar.hints.fixed || self.toolbar.hints.cycle_key.is_some() {
+            self.stop_hints();
+            self.update(self.pointer, false);
+            self.invalidate_controls();
         }
+        if self.quick() {
+            if self.locked() {
+                self.toolbar.quick = QuickEdit::Paused;
+                self.invalidate_strip();
+            } else {
+                self.toolbar_key(self.toolbar.key.1, false);
+            }
+        }
+    }
+    pub unsafe fn toolbar_key(&mut self, vk: u16, down: bool) -> Option<Action> {
+        if !self.is_toolbar_key(vk) || down == (self.toolbar.quick == QuickEdit::Held) {
+            return None;
+        }
+        if self.locked() {
+            self.toolbar.quick = if down {
+                QuickEdit::Held
+            } else if self.busy() {
+                QuickEdit::FinishStroke
+            } else {
+                QuickEdit::Paused
+            };
+            self.invalidate_strip();
+            return (self.toolbar.quick == QuickEdit::Paused).then_some(Pin);
+        }
+        if down {
+            self.toolbar.more = false;
+            self.invalidate_controls();
+            self.stop_hints();
+            if self.lens {
+                self.toggle_lens()
+            }
+            self.toolbar.tool = 4;
+            self.toolbar.quick = QuickEdit::Held;
+            self.invalidate_strip();
+        } else {
+            self.invalidate_strip();
+            self.toolbar.quick = QuickEdit::Off;
+            self.track_hints();
+            self.invalidate_controls();
+        }
+        None
     }
     pub unsafe fn lock(&mut self) {
         let Some(a) = self.target else { return };
-        self.start = None;
-        self.editor = Some(draw::Canvas::embedded(self.h, a));
-        if self.mode() == Some(EDIT) {
-            self.tool(1);
+        self.invalidate_controls();
+        self.invalidate_lens();
+        if self.quick() {
+            self.invalidate_strip();
         }
+        self.stop_hints();
+        self.start = None;
+        let mut editor = draw::Canvas::embedded(self.h, a);
+        if self.quick() {
+            editor.kind = self.toolbar.tool;
+        } else if self.mode() == Some(EDIT) {
+            editor.kind = 1
+        }
+        self.editor = Some(editor);
         self.lens = false;
         KillTimer(self.h, 6);
-        InvalidateRect(self.h, null(), 0);
+        self.invalidate_strip();
+    }
+    pub(super) unsafe fn preview_button(&mut self, p: Point) -> bool {
+        if !self.quick() {
+            return false;
+        }
+        let strip = self.strip();
+        if let Some(Tool(id)) = self.button(strip, p) {
+            if id == 15 {
+                self.invalidate_strip_at(strip);
+                self.toolbar.more = !self.toolbar.more;
+            } else {
+                self.toolbar.tool = id;
+            }
+            self.invalidate_strip();
+        }
+        strip.contains(p)
     }
     pub unsafe fn output(&self) -> Option<Bitmap> {
         let Area(x, y, w, h) = self.target?;
@@ -115,6 +221,9 @@ impl Overlay {
         Some(b)
     }
     pub unsafe fn nudge(&mut self, dx: i32, dy: i32) {
+        if self.source_pin.is_some() {
+            return;
+        }
         let Some(Area(x, y, w, h)) = self.target else {
             return;
         };
@@ -139,8 +248,10 @@ impl Overlay {
         self.invalidate_target(self.target.unwrap());
         self.invalidate_strip();
     }
-    unsafe fn invalidate_strip(&self) {
-        let Area(x, y, w, u) = self.strip();
+    pub(super) unsafe fn invalidate_strip(&self) {
+        self.invalidate_strip_at(self.strip());
+    }
+    pub(super) unsafe fn invalidate_strip_at(&self, Area(x, y, w, u): Area) {
         InvalidateRect(
             self.h,
             &box_at(x - self.bounds.0, y - self.bounds.1 - u, w, u * 3),
@@ -149,18 +260,30 @@ impl Overlay {
     }
     pub unsafe fn shortcut(&mut self, key: u32, repeat: bool) -> Option<Action> {
         use keys::Cmd;
-        let busy = self.start.is_some() || self.editor.as_ref().is_some_and(|c| c.drawing);
+        let busy = self.busy();
         let crop = matches!(self.mode(), None | Some(EDIT));
-        match self.toolbar.local.find(keys::Scope::Capture, key) {
+        let find = |key| self.toolbar.local.find(keys::Scope::Capture, key);
+        let cmd = find(key).or_else(|| {
+            if self.toolbar.quick != QuickEdit::Held {
+                return None;
+            }
+            let modifier = match self.toolbar.key.1 {
+                VK_SHIFT => 0x10000,
+                VK_CONTROL => 0x20000,
+                _ => return None,
+            };
+            find(key & !modifier).filter(|cmd| matches!(cmd, Cmd::Shot(_)))
+        });
+        match cmd {
             Some(Cmd::Pointer(dx, dy)) => {
                 let (x, y) = self.pointer;
                 SetCursorPos(x + dx, y + dy);
             }
             Some(Cmd::Lens) if !repeat => self.toggle_lens(),
-            Some(Cmd::Cycle) if !repeat && !self.locked() && !busy => self.cycle(),
+            Some(Cmd::Cycle) if !repeat && !self.locked() && !busy => self.hold_modes(key),
             Some(Cmd::Shot(action)) if !repeat && !busy && crop => {
                 if !matches!(action, Tool(_))
-                    || (self.locked() && self.toolbar.tools.contains(&EDIT))
+                    || (self.locked() && (self.quick() || self.toolbar.slot(Some(EDIT)).is_some()))
                 {
                     return Some(action);
                 }
@@ -183,6 +306,15 @@ impl Overlay {
         None
     }
     pub unsafe fn edit(&mut self, m: u32, w: usize, p: Point) -> Option<Action> {
+        let action = self.edit_input(m, w, p);
+        if self.toolbar.quick == QuickEdit::FinishStroke && !self.busy() {
+            self.toolbar.quick = QuickEdit::Paused;
+            self.invalidate_strip();
+            return (m == WM_LBUTTONUP).then_some(Pin);
+        }
+        action
+    }
+    unsafe fn edit_input(&mut self, m: u32, w: usize, p: Point) -> Option<Action> {
         let a = self.target?;
         let drawing = self.editor.as_ref()?.drawing;
         if let Some(anchor) = self.start {
@@ -214,8 +346,8 @@ impl Overlay {
         }
         if m == WM_MOUSEMOVE {
             let strip = self.strip();
-            let old = self.slot(strip, self.pointer);
-            let next = self.slot(strip, p);
+            let old = Self::slot(strip, self.pointer);
+            let next = Self::slot(strip, p);
             self.invalidate_lens();
             self.pointer = p;
             self.invalidate_lens();
@@ -234,13 +366,17 @@ impl Overlay {
             }
         }
         if matches!(m, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && !drawing {
-            if let Some(cmd) = self.button(p) {
-                return Some(cmd);
+            let strip = self.strip();
+            if strip.contains(p) {
+                return self.button(strip, p);
             }
             if !a.contains(p) {
                 return None;
             }
             if self.editor.as_ref()?.kind == 0 {
+                if self.source_pin.is_some() {
+                    return None;
+                }
                 if m == WM_LBUTTONDBLCLK {
                     return Some(Pin);
                 }
@@ -250,11 +386,33 @@ impl Overlay {
             }
         }
         if drawing || matches!(m, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
-            self.editor.as_mut()?.input(m, w, p);
+            let editor = self.editor.as_mut()?;
+            let w = if self.toolbar.quick == QuickEdit::Held && self.toolbar.key.1 == VK_SHIFT {
+                w & !4 // Shift is the toolbar key, not a shape constraint.
+            } else {
+                w
+            };
+            editor.input(m, w, p);
+            // The text dialog can receive the key-up while it owns the keyboard.
+            if editor.kind == 5
+                && self.toolbar.quick == QuickEdit::Held
+                && GetKeyState(self.toolbar.key.1 as i32) >= 0
+            {
+                return self.toolbar_key(self.toolbar.key.1, false);
+            }
         }
         None
     }
     pub unsafe fn tool(&mut self, id: u32) {
+        if id == 15 {
+            self.invalidate_strip();
+            self.toolbar.more = !self.toolbar.more;
+            if self.source_pin.is_some() && !self.pin_region() {
+                self.toolbar.more = !self.toolbar.more;
+            }
+            self.invalidate_strip();
+            return;
+        }
         if id == 6 && self.lens {
             self.toggle_lens();
         }
@@ -288,15 +446,20 @@ impl Overlay {
             c.render(dc);
             RestoreDC(dc, state);
         }
-        let Area(x, y, width, u) = self.strip();
+        self.paint_strip(dc);
+    }
+    pub(super) unsafe fn paint_strip(&self, dc: HDC) {
+        let editor = self.editor.as_ref();
+        let kind = editor.map_or(self.toolbar.tool, |c| c.kind);
+        let strip @ Area(x, y, width, u) = self.strip();
         let (x, y) = (x - self.bounds.0, y - self.bounds.1);
         if RectVisible(dc, &box_at(x, y - u, width, u * 3)) == 0 {
             return;
         }
-        let hover = self.button(self.pointer);
+        let hover = self.button(strip, self.pointer);
         let state = SaveDC(dc);
         SetBkMode(dc, TRANSPARENT as i32);
-        panel::block(dc, box_at(x, y, width, u), 0x242221, 0x484443, 14);
+        panel::block(dc, box_at(x, y, width, u), PANEL, EDGE, self.toolbar.px(18));
         let font = *self
             .toolbar
             .icon_font
@@ -305,13 +468,20 @@ impl Overlay {
         let mut tip = None;
         for (i, &(cmd, glyph)) in self.buttons().enumerate() {
             let left = x + i as i32 * u;
-            if hover == Some(cmd) && !c.drawing {
+            if hover == Some(cmd) && editor.is_some_and(|c| !c.drawing) && self.source_pin.is_none()
+            {
                 let text = match cmd {
                     Ocr => self.toolbar.ocr_hint.clone(),
                     Cancel => "取消  Esc".into(),
-                    Tool(8) if c.kind == 6 => format!(
+                    Tool(15) => if self.toolbar.more {
+                        "收起"
+                    } else {
+                        "更多工具"
+                    }
+                    .into(),
+                    Tool(8) if kind == 6 => format!(
                         "{}  {}",
-                        c.color_hint(),
+                        editor.unwrap().color_hint(),
                         self.toolbar.local.label(keys::Cmd::Shot(cmd), "  ")
                     ),
                     _ => self.toolbar.local.label(keys::Cmd::Shot(cmd), "  "),
@@ -321,13 +491,20 @@ impl Overlay {
             if RectVisible(dc, &box_at(left, y, u, u)) == 0 {
                 continue;
             }
-            let active = cmd == Tool(c.kind);
+            let active = cmd == Tool(kind) || (cmd == Tool(15) && self.toolbar.more);
             if hover == Some(cmd) || active {
-                let bg = if active { 0xb96520 } else { 0x45413e };
-                panel::block(dc, box_at(left + 3, y + 3, u - 6, u - 6), bg, bg, 10);
+                let bg = if active { ACTIVE } else { HOVER };
+                let pad = self.toolbar.px(4).min(u / 4);
+                panel::block(
+                    dc,
+                    box_at(left + pad, y + pad, u - 2 * pad, u - 2 * pad),
+                    bg,
+                    bg,
+                    self.toolbar.px(12),
+                );
             }
             if matches!(cmd, Tool(2) | Pin | Cancel) {
-                fill(dc, Area(left, y + u / 4, 1, u / 2), 0x514e49);
+                fill(dc, Area(left, y + u / 4, 1, u / 2), DIVIDER);
             }
             let color = match cmd {
                 Cancel => 0x4764ff,
@@ -356,7 +533,7 @@ impl Overlay {
                     Tool(3 | 8) => {
                         if cmd == Tool(8) {
                             SelectObject(dc, GetStockObject(DC_BRUSH));
-                            SetDCBrushColor(dc, c.swatch());
+                            SetDCBrushColor(dc, editor.map_or(0x3535ff, |c| c.swatch()));
                         }
                         Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
                     }
@@ -377,123 +554,29 @@ impl Overlay {
             }
         }
         SelectObject(dc, old);
+        if self.quick() && RectVisible(dc, &box_at(x + width - u * 3, y, 3 * u, u)) != 0 {
+            let left = x + width - u * 3;
+            fill(dc, Area(left, y + u / 4, 1, u / 2), DIVIDER);
+            SelectObject(dc, self.toolbar.label(self.h));
+            caption(
+                dc,
+                box_at(left, y, 3 * u, u),
+                &if !self.locked() {
+                    "框选后标注".into()
+                } else if self.toolbar.quick != QuickEdit::Paused {
+                    format!("松开 {} 贴图", self.toolbar.key.0)
+                } else {
+                    format!("按 {} 贴图", self.toolbar.key.0)
+                },
+                0xffeee0,
+            );
+            SelectObject(dc, old);
+        }
         if let Some((left, text)) = tip {
             let r = self.tip_rect(left, x, y, width, u);
-            panel::block(dc, r, PANEL, 0x464341, 10);
+            panel::block(dc, r, PANEL, EDGE, self.toolbar.px(12));
             caption(dc, r, &text, 0xffffff);
         }
         RestoreDC(dc, state);
-    }
-    pub(super) fn hints(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        let normal = self.mode().is_none();
-        let crop = normal || self.mode() == Some(EDIT);
-        let [pointer, lens, copy, save, pin, cycle] = self
-            .toolbar
-            .help
-            .each_ref()
-            .map(|(label, key)| (*label, key.as_str()));
-        [
-            Some(pointer),
-            crop.then_some(("微调选区", "← ↑ ↓ →")),
-            Some(lens),
-            normal.then_some(("按住打开工具栏", self.toolbar.key.0)),
-            crop.then_some(copy),
-            crop.then_some(save),
-            crop.then_some(pin),
-            (crop && self.toolbar.tools.contains(&EDIT))
-                .then_some(("正方形、圆、直线", "Shift+拖动")),
-            (!self.toolbar.tools.is_empty()).then_some(cycle),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|(_, key)| !key.is_empty())
-        .chain(
-            self.toolbar
-                .names()
-                .zip(self.toolbar.shortcuts.iter().map(String::as_str))
-                .take(if self.monitor.3 >= self.toolbar.px(380) {
-                    self.toolbar.mode_count()
-                } else {
-                    0
-                }),
-        )
-    }
-
-    pub(super) fn help_rect(&self) -> Option<RECT> {
-        if self.start.is_some() || self.locked() {
-            return None;
-        }
-        let slot = self.toolbar.hit(self.monitor, self.pointer)?;
-        let Area(l, _, w, h) = self.monitor;
-        let Area(bx, by, bw, bh) = self.toolbar.area(self.monitor);
-        let row = self.toolbar.px(20);
-        let (x, width, height) = if slot < self.toolbar.mode_count() {
-            let n = self.toolbar.shortcuts[slot].chars().count() as i32;
-            let width = (row * 3).max(row + n * row * 2 / 5);
-            let center = bx + (2 * slot as i32 + 1) * self.toolbar.step(w);
-            (center - width / 2, width, row * 7 / 5)
-        } else if slot == self.toolbar.mode_count() {
-            let (count, longest) = self.hints().fold((0, 0), |(n, max), (_, key)| {
-                (n + 1, max.max(key.chars().count() as i32))
-            });
-            let width = row * 10 + (longest - 11).max(0) * row * 2 / 5;
-            (bx + bw - width, width, row * count + 12)
-        } else {
-            return None;
-        };
-        if w < width + 16 || h < height + bh + self.toolbar.px(20) {
-            return None;
-        }
-        let x = x.clamp(l + 8, l + w - width - 8);
-        let y = if self.toolbar.bottom {
-            by - height - 5
-        } else {
-            by + bh + 5
-        };
-        Some(box_at(x - self.bounds.0, y - self.bounds.1, width, height))
-    }
-
-    pub(super) unsafe fn paint_help(&self, dc: HDC) {
-        let Some(r) = self.help_rect() else { return };
-        let row = self.toolbar.px(20);
-        render::batch(dc, r, None, || {
-            panel::block_alpha(dc, r, 0x241c15, 0x241c15, 12, 228);
-            let font = *self
-                .toolbar
-                .help_font
-                .get_or_init(|| panel::font(self.h, 13, 500, false));
-            let key_font = *self
-                .toolbar
-                .key_font
-                .get_or_init(|| panel::font(self.h, 12, 400, false));
-            let old = SelectObject(dc, font);
-            SetBkMode(dc, TRANSPARENT as i32);
-            if let Some(slot) = self
-                .toolbar
-                .hit(self.monitor, self.pointer)
-                .filter(|&i| i < self.toolbar.mode_count())
-            {
-                SelectObject(dc, key_font);
-                caption(dc, r, &self.toolbar.shortcuts[slot], 0xffffff);
-                SelectObject(dc, old);
-                return;
-            }
-            for (i, (label, key)) in self.hints().enumerate() {
-                let y = r.top + 6 + i as i32 * row;
-                let flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-                SetTextColor(dc, 0xffffff);
-                render::text(dc, label, box_at(r.left + row / 2, y, row * 5, row), flags);
-                SelectObject(dc, key_font);
-                SetTextColor(dc, 0xffe4cd);
-                render::text(
-                    dc,
-                    key,
-                    box_at(r.left + row * 11 / 2, y, r.right - r.left - row * 6, row),
-                    flags | DT_RIGHT,
-                );
-                SelectObject(dc, font);
-            }
-            SelectObject(dc, old);
-        });
     }
 }

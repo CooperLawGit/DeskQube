@@ -217,6 +217,9 @@ impl Canvas {
     pub fn masked(&self) -> bool {
         self.kind == 6 || self.strokes.iter().any(|line| line.kind == 6)
     }
+    pub fn is_empty(&self) -> bool {
+        self.strokes.is_empty()
+    }
     pub fn swatch(&self) -> u32 {
         if self.kind == 6 {
             TONES[self.tone].1[3].swap_bytes() >> 8
@@ -329,13 +332,33 @@ impl Canvas {
                 self.drawing = !matches!(self.kind, 5 | 7);
                 if self.drawing {
                     SetCapture(self.h);
+                    if self.region.is_some() {
+                        let bounds = rect(self.h);
+                        let (x, y) = (a.0 - bounds.0 + p.0, a.1 - bounds.1 + p.1);
+                        let pad = self.width + 22;
+                        InvalidateRect(
+                            self.h,
+                            &RECT {
+                                left: x - pad,
+                                top: y - pad,
+                                right: x + pad,
+                                bottom: y + pad,
+                            },
+                            0,
+                        );
+                        return false;
+                    }
                 }
                 0
             }
             WM_MOUSEMOVE | WM_LBUTTONUP if self.drawing => {
+                if m == WM_LBUTTONUP {
+                    self.drawing = false;
+                    ReleaseCapture();
+                }
                 if let Some(s) = self.strokes.last_mut() {
                     let mut p = p;
-                    if GetKeyState(VK_SHIFT as i32) < 0 {
+                    if w & 4 != 0 {
                         p = constrain(s.kind, s.points[0], p);
                     }
                     if m == WM_MOUSEMOVE && s.points.last() == Some(&p) {
@@ -347,23 +370,21 @@ impl Canvas {
                     }
                     s.points.push(p);
                     s.at = Instant::now();
-                    if s.kind == 1 && self.region.is_some() && m == WM_MOUSEMOVE {
+                    if self.region.is_some() {
                         let bounds = rect(self.h);
                         let (x, y) = (a.0 - bounds.0, a.1 - bounds.1);
-                        let pad = s.width + 1;
+                        // Redraw the previous and new shape, including the 20 px arrowhead.
+                        let first = if s.kind == 1 { last } else { s.points[0] };
+                        let pad = s.width + if s.kind == 4 { 22 } else { 2 };
                         let r = RECT {
-                            left: x + last.0.min(p.0) - pad,
-                            top: y + last.1.min(p.1) - pad,
-                            right: x + last.0.max(p.0) + pad,
-                            bottom: y + last.1.max(p.1) + pad,
+                            left: x + first.0.min(last.0).min(p.0) - pad,
+                            top: y + first.1.min(last.1).min(p.1) - pad,
+                            right: x + first.0.max(last.0).max(p.0) + pad,
+                            bottom: y + first.1.max(last.1).max(p.1) + pad,
                         };
                         InvalidateRect(self.h, &r, 0);
                         return false;
                     }
-                }
-                if m == WM_LBUTTONUP {
-                    self.drawing = false;
-                    ReleaseCapture();
                 }
                 0
             }

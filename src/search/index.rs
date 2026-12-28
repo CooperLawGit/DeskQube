@@ -1,8 +1,20 @@
 use memchr::{memchr, memmem, memrchr};
-use pinyin::ToPinyin;
 use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 mod snapshot;
+
+include!(concat!(env!("OUT_DIR"), "/syllables.rs"));
+
+pub(super) fn syllable(c: char) -> Option<&'static str> {
+    let page = c as usize / 64;
+    let mask = *MASKS.get(page)?;
+    let bit = 1u64 << (c as usize % 64);
+    if mask & bit == 0 {
+        return None;
+    }
+    let slot = OFFSETS[page] as usize + (mask & (bit - 1)).count_ones() as usize;
+    Some(WORDS[IDS[slot] as usize])
+}
 
 pub const LIMIT: usize = 100;
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,8 +60,7 @@ pub(super) fn highlights(name: &str, query: &str) -> Vec<Range<u32>> {
             let mut offsets = Vec::new();
             let mut pos = 0u32;
             for c in lower.chars() {
-                if let Some(py) = c.to_pinyin() {
-                    let s = py.plain();
+                if let Some(s) = syllable(c) {
                     alias.push_str(if initials { &s[..1] } else { s });
                 } else {
                     alias.push(c);
@@ -81,6 +92,7 @@ const BLOCK: usize = 1024;
 const BUCKETS: usize = 512;
 const OVERLAP: usize = 32;
 const CASE_BLOCK: usize = 512;
+#[inline(always)]
 fn bucket(gram: &[u8]) -> usize {
     if gram[0] == 0 {
         if gram[2] == 0 {
@@ -90,6 +102,14 @@ fn bucket(gram: &[u8]) -> usize {
     }
     let v = u32::from_le_bytes([gram[0], gram[1], gram[2], 0]);
     64 + (((v.wrapping_mul(0x9e3779b1) >> 16) as usize * (BUCKETS - 64)) >> 16)
+}
+
+fn buckets(pattern: &[u8]) -> Vec<u16> {
+    pattern
+        .windows(3)
+        .take(OVERLAP + 1)
+        .map(|g| bucket(g) as u16)
+        .collect()
 }
 
 struct Node {
@@ -113,8 +133,9 @@ pub struct Index {
     grams: Vec<[u64; BUCKETS]>,
     names: Vec<u8>,
     case_pages: Vec<u32>,
-    capitals: Vec<[u8; CASE_BLOCK / 8]>,
+    capitals: Vec<[u64; CASE_BLOCK / 64]>,
     phonetic: Vec<u8>,
+    spelling: Vec<u8>,
     aliases: Vec<(u32, u32)>,
     last_folder: std::cell::RefCell<FolderRanges>,
     removed: usize,
@@ -123,13 +144,14 @@ pub struct Index {
 
 #[derive(Default)]
 struct FolderRanges {
-    relative: String,
+    scope: String,
     runs: Vec<Range<u32>>,
     nodes: usize,
     removed: usize,
 }
 
 // Grow quickly during the initial scan, then limit spare memory on live updates.
+#[inline]
 fn space<T>(v: &mut Vec<T>, n: usize, live: bool) {
     if v.capacity() - v.len() < n {
         let step = if live { v.len() / 16 } else { v.len() };
@@ -153,6 +175,7 @@ impl Index {
             case_pages: Vec::new(),
             capitals: Vec::new(),
             phonetic: vec![0],
+            spelling: Vec::new(),
             aliases: Vec::new(),
             last_folder: Default::default(),
             removed: 0,
@@ -164,6 +187,7 @@ impl Index {
         self.nodes.len() - 1 - self.removed
     }
 
+    #[inline]
     pub fn bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Node>()
             + self.groups.capacity() * size_of::<(u32, Range<u32>)>()
@@ -174,6 +198,7 @@ impl Index {
             + self.case_pages.capacity() * 4
             + self.capitals.capacity() * (CASE_BLOCK / 8)
             + self.phonetic.capacity()
+            + self.spelling.capacity()
             + self.aliases.capacity() * 8
     }
 
@@ -242,10 +267,10 @@ impl Index {
                 if *page == u32::MAX {
                     *page = self.capitals.len() as u32;
                     space(&mut self.capitals, 1, self.live);
-                    self.capitals.push([0; CASE_BLOCK / 8]);
+                    self.capitals.push([0; CASE_BLOCK / 64]);
                 }
                 let bit = (start + i) % CASE_BLOCK;
-                self.capitals[*page as usize][bit / 8] |= 1 << (bit % 8);
+                self.capitals[*page as usize][bit / 64] |= 1 << (bit % 64);
                 *b = b.to_ascii_lowercase();
             }
         }
@@ -255,45 +280,71 @@ impl Index {
             self.grams.push([0; BUCKETS]);
         }
         // Include both separators so prefix, suffix and exact searches use the same filter.
-        for (i, gram) in self.names[start - 1..].windows(3).enumerate() {
-            let block = (start - 1 + i) / BLOCK;
-            let hash = bucket(gram);
-            self.grams[block / 64][hash] |= 1 << (block % 64);
-            if block != 0 && (start - 1 + i) % BLOCK < OVERLAP {
-                self.grams[(block - 1) / 64][hash] |= 1 << ((block - 1) % 64);
+        let mut pos = start - 1;
+        let end = self.names.len() - 2;
+        while pos < end {
+            let block = pos / BLOCK;
+            let next = end.min((block + 1) * BLOCK);
+            let bit = 1 << (block % 64);
+            let page = &mut self.grams[block / 64];
+            for gram in self.names[pos..next + 2].windows(3) {
+                page[bucket(gram)] |= bit;
             }
-        }
-        if !name.is_ascii() && name.chars().any(|c| c.to_pinyin().is_some()) {
-            // Initials and full pinyin share one offset and one file ID.
-            space(&mut self.aliases, 1, self.live);
-            self.aliases.push((self.phonetic.len() as u32, id));
-            space(&mut self.phonetic, name.len() * 3 + 2, self.live);
-            for initials in [true, false] {
-                for ch in name.chars() {
-                    if let Some(py) = ch.to_pinyin() {
-                        let syllable = py.plain().as_bytes();
-                        self.phonetic.extend_from_slice(if initials {
-                            &syllable[..1]
-                        } else {
-                            syllable
-                        });
-                    } else {
-                        self.phonetic.extend_from_slice(
-                            ch.to_ascii_lowercase().encode_utf8(&mut [0; 4]).as_bytes(),
-                        );
-                    }
+            let overlap = next.min(block * BLOCK + OVERLAP);
+            if block != 0 && pos < overlap {
+                let page = &mut self.grams[(block - 1) / 64];
+                for gram in self.names[pos..overlap + 2].windows(3) {
+                    page[bucket(gram)] |= 1 << ((block - 1) % 64);
                 }
-                self.phonetic.push(0);
             }
+            pos = next;
+        }
+        if !name.is_ascii() {
+            self.add_alias(id, start, name);
         }
         id
     }
 
+    fn add_alias(&mut self, id: u32, start: usize, name: &str) {
+        // Reuse the lowercase UTF-8 bytes between Chinese characters for both aliases.
+        let lower = &self.names[start..start + name.len()];
+        let offset = self.phonetic.len();
+        let full = &mut self.spelling;
+        full.clear();
+        let mut from = 0;
+        for (i, ch) in name.char_indices() {
+            if ch.is_ascii() {
+                continue;
+            }
+            let Some(py) = syllable(ch) else { continue };
+            if from == 0 {
+                space(&mut self.phonetic, name.len() * 3 + 2, self.live);
+                full.reserve(name.len() * 2);
+            }
+            self.phonetic.extend_from_slice(&lower[from..i]);
+            self.phonetic.push(py.as_bytes()[0]);
+            full.extend_from_slice(&lower[from..i]);
+            full.extend_from_slice(py.as_bytes());
+            from = i + ch.len_utf8();
+        }
+        if from != 0 {
+            space(&mut self.aliases, 1, self.live);
+            self.aliases.push((offset as u32, id));
+            self.phonetic.extend_from_slice(&lower[from..]);
+            self.phonetic.push(0);
+            self.phonetic.extend_from_slice(full);
+            self.phonetic.extend_from_slice(&lower[from..]);
+            self.phonetic.push(0);
+        }
+    }
+
+    #[inline(always)]
     fn name(&self, id: u32) -> &[u8] {
         let start = self.nodes[id as usize].start as usize;
         &self.names[start..self.end_offset(id + 1) - 1]
     }
 
+    #[inline(always)]
     fn end_offset(&self, next: u32) -> usize {
         self.nodes
             .get(next as usize)
@@ -309,7 +360,7 @@ impl Index {
         let mut len = root.len();
         let mut node = id;
         while node != 0 {
-            len += self.name(node).len() + 1;
+            len += self.end_offset(node + 1) - self.nodes[node as usize].start as usize;
             node = self.nodes[node as usize].parent();
         }
         let mut buf = vec![0; len];
@@ -326,18 +377,29 @@ impl Index {
         String::from_utf8(buf).unwrap()
     }
 
-    fn uppercase(&self, offset: usize) -> bool {
+    #[inline(always)]
+    fn capitals_at(&self, offset: usize) -> u64 {
         let page = self.case_pages[offset / CASE_BLOCK];
-        let bit = offset % CASE_BLOCK;
-        page != u32::MAX && self.capitals[page as usize][bit / 8] & (1 << (bit % 8)) != 0
+        if page == u32::MAX {
+            return 0;
+        }
+        self.capitals[page as usize][(offset % CASE_BLOCK) / 64] >> (offset % 64)
     }
 
     fn restore_case(&self, id: u32, buf: &mut [u8]) {
         let start = self.nodes[id as usize].start as usize;
-        for (i, b) in buf.iter_mut().enumerate() {
-            if self.uppercase(start + i) {
-                b.make_ascii_uppercase();
+        let mut i = 0;
+        while i < buf.len() {
+            let mut mask = self.capitals_at(start + i);
+            while mask != 0 {
+                let pos = i + mask.trailing_zeros() as usize;
+                if pos >= buf.len() {
+                    return;
+                }
+                buf[pos].make_ascii_uppercase();
+                mask &= mask - 1;
             }
+            i += 64 - (start + i) % 64;
         }
     }
 
@@ -374,7 +436,7 @@ impl Index {
         let start = self.nodes[id as usize].start as usize;
         name.bytes()
             .enumerate()
-            .all(|(i, b)| b.is_ascii_uppercase() == self.uppercase(start + i))
+            .all(|(i, b)| b.is_ascii_uppercase() == (self.capitals_at(start + i) & 1 != 0))
     }
 
     pub fn unchanged_file(&self, id: u32, name: &str) -> bool {
@@ -427,26 +489,26 @@ impl Index {
             fallback = Some(id);
             self.same_case(id, name)
         };
+        let mut key = format!("\0{name}\0");
+        key.make_ascii_lowercase();
+        let lower = &key.as_bytes()[1..=name.len()];
         let mut finder = None;
         for range in self.child_ranges(parent) {
             if range.len() < 512 {
                 for id in range {
-                    if self.name(id).eq_ignore_ascii_case(name.as_bytes()) && matches(id) {
+                    if self.name(id) == lower && matches(id) {
                         return Some(id);
                     }
                 }
                 continue;
             }
             // Reuse the search filter for large directories without a second filename index.
-            let finder = finder.get_or_insert_with(|| {
-                let mut key = format!("\0{name}\0");
-                key.make_ascii_lowercase();
-                memmem::Finder::new(&key).into_owned()
-            });
+            let (finder, hashes) =
+                finder.get_or_insert_with(|| (memmem::Finder::new(&key), buckets(key.as_bytes())));
             let mut pos = self.nodes[range.start as usize].start as usize - 1;
             let end = self.end_offset(range.end);
             while pos < end {
-                let span = self.candidates(pos, end, finder.needle());
+                let span = self.candidates(pos, end, hashes);
                 let Some(delta) =
                     finder.find(&self.names[span.start..end.min(span.end + name.len() + 1)])
                 else {
@@ -484,23 +546,33 @@ impl Index {
         }
     }
 
-    // Resolve a full path once, then follow only the indexed directory runs in its subtree.
+    fn ranges(&self, scope: &str, cancelled: &impl Fn() -> bool) -> Option<Vec<Range<u32>>> {
+        if scope.is_empty() {
+            return Some(std::iter::once(1..self.nodes.len() as u32).collect());
+        }
+        // Keep the drive in the key. C:\Team is exact, while Team also matches ArtTeam.
+        let mut cache = self.last_folder.borrow_mut();
+        let unchanged = cache.nodes == self.nodes.len() && cache.removed == self.removed;
+        if unchanged && cache.scope == scope {
+            return Some(cache.runs.clone());
+        }
+        let runs = self.resolve_ranges(scope, cancelled)?;
+        if runs.len() <= 4096 {
+            *cache = FolderRanges {
+                scope: scope.into(),
+                runs: runs.clone(),
+                nodes: self.nodes.len(),
+                removed: self.removed,
+            };
+        }
+        Some(runs)
+    }
+
     fn folder_ranges(
         &self,
         relative: &str,
         cancelled: &impl Fn() -> bool,
     ) -> Option<Vec<Range<u32>>> {
-        if relative.is_empty() {
-            return Some(std::iter::once(1..self.nodes.len() as u32).collect());
-        }
-        // Nodes are appended or marked dead. Either change invalidates the last subtree.
-        let mut cache = self.last_folder.borrow_mut();
-        if cache.nodes == self.nodes.len()
-            && cache.removed == self.removed
-            && cache.relative == relative
-        {
-            return Some(cache.runs.clone());
-        }
         let mut id = 0;
         for part in relative.split('\\').filter(|s| !s.is_empty()) {
             if cancelled() {
@@ -565,19 +637,14 @@ impl Index {
                 false
             }
         });
-        if runs.len() <= 4096 {
-            *cache = FolderRanges {
-                relative: relative.into(),
-                runs: runs.clone(),
-                nodes: self.nodes.len(),
-                removed: self.removed,
-            };
-        }
         Some(runs)
     }
 
-    // Relative paths retain the existing suffix matching for typed queries.
-    fn ranges(&self, scope: &str, cancelled: &impl Fn() -> bool) -> Option<Vec<Range<u32>>> {
+    fn resolve_ranges(
+        &self,
+        scope: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> Option<Vec<Range<u32>>> {
         if scope.as_bytes().get(1) == Some(&b':') {
             let root = self.root.trim_end_matches('\\');
             if let Some(rest) = relative_path(root, scope) {
@@ -591,7 +658,7 @@ impl Index {
         let scope = scope.to_ascii_lowercase();
         let scope = scope.as_str();
         let root = self.root.trim_end_matches('\\').to_ascii_lowercase();
-        if scope.is_empty() || root.ends_with(scope) || root.starts_with(&format!("{scope}\\")) {
+        if root.ends_with(scope) || root.starts_with(&format!("{scope}\\")) {
             return Some(std::iter::once(1..self.nodes.len() as u32).collect());
         }
         let last = scope.rsplit('\\').next().unwrap().as_bytes();
@@ -633,15 +700,14 @@ impl Index {
         Some(ranges)
     }
 
-    fn candidates(&self, pos: usize, end: usize, pattern: &[u8]) -> Range<usize> {
+    fn candidates(&self, pos: usize, end: usize, buckets: &[u16]) -> Range<usize> {
         let mut block = pos / BLOCK;
         let mut bit = block % 64;
-        let grams = &pattern[..pattern.len().min(OVERLAP + 3)];
         while block * BLOCK < end {
             let page = &self.grams[block / 64];
             let mut bits = u64::MAX;
-            for g in grams.windows(3) {
-                bits &= page[bucket(g)];
+            for &hash in buckets {
+                bits &= page[hash as usize];
                 if bits == 0 {
                     break;
                 }
@@ -666,8 +732,10 @@ impl Index {
         if cancelled() || input.contains('\0') {
             return None;
         }
-        let query = input.trim().replace('/', "\\");
-        let (scope, text) = query.rsplit_once('\\').unwrap_or(("", &query));
+        let input = input.trim();
+        let normalized = input.contains('/').then(|| input.replace('/', "\\"));
+        let query = normalized.as_deref().unwrap_or(input);
+        let (scope, text) = query.rsplit_once('\\').unwrap_or(("", query));
         let text = text.to_ascii_lowercase();
         let (terms, ext) = filters(&text);
         let mut terms = terms.into_iter().map(str::as_bytes).collect::<Vec<_>>();
@@ -676,10 +744,14 @@ impl Index {
             return Some(Vec::new());
         }
         let ranges = self.ranges(scope, &cancelled)?;
+        if ranges.is_empty() {
+            return Some(Vec::new());
+        }
         let mut best = BinaryHeap::with_capacity(LIMIT + 1);
         for phonetic in [false, true] {
             let data = if phonetic {
-                if terms.is_empty()
+                if self.aliases.is_empty()
+                    || (best.len() == LIMIT && matches!(best.peek(), Some((0 | 1, _, _))))
                     || !terms
                         .iter()
                         .any(|t| t.len() >= 2 && t.iter().any(u8::is_ascii_alphabetic))
@@ -722,7 +794,15 @@ impl Index {
             } else {
                 2
             };
-            let mut finder = memmem::Finder::new(&pattern).into_owned();
+            let prepare = |pattern: &[u8]| {
+                let hashes = if phonetic {
+                    Vec::new()
+                } else {
+                    buckets(pattern)
+                };
+                (memmem::Finder::new(pattern).into_owned(), hashes)
+            };
+            let (mut finder, mut hashes) = prepare(&pattern);
             let penalty = if phonetic { 2 } else { 0 };
             let offset = |id: u32| {
                 if phonetic {
@@ -743,8 +823,8 @@ impl Index {
                         return None;
                     }
                     let mut end = (pos + (2 << 20)).min(limit);
-                    if !phonetic && pattern.len() >= 3 {
-                        let span = self.candidates(pos, end, &pattern);
+                    if !hashes.is_empty() {
+                        let span = self.candidates(pos, end, &hashes);
                         pos = span.start;
                         end = span.end;
                         if pos == end {
@@ -812,7 +892,7 @@ impl Index {
                             if tier == 0 {
                                 pattern.push(0);
                             }
-                            finder = memmem::Finder::new(&pattern).into_owned();
+                            (finder, hashes) = prepare(&pattern);
                         }
                     }
                 }

@@ -25,11 +25,13 @@ fn snapshot_roundtrip_and_damage() {
         bad[i] ^= 0x01;
         assert!(read(&bad, &ix.root).is_err(), "corrupt byte {i}");
     }
-    let mut bad = Index::new(&ix.root);
-    bad.insert(0, "..", true);
-    let mut invalid = Vec::new();
-    bad.write_snapshot(&mut invalid, || false).unwrap();
-    assert!(read(&invalid, &ix.root).is_err());
+    for name in [".", "..", "a/b", r"a\b", "a:b", "a\0b"] {
+        let mut bad = Index::new(&ix.root);
+        bad.insert(0, name, true);
+        let mut invalid = Vec::new();
+        bad.write_snapshot(&mut invalid, || false).unwrap();
+        assert!(read(&invalid, &ix.root).is_err(), "{name:?}");
+    }
 }
 
 #[test]
@@ -135,7 +137,7 @@ fn mixed_names_match_exhaustive_search() {
             "活动数据",
             "UI模型",
             "角色属性",
-            "旧版本",
+            "场景图",
             "网络",
             "脚本",
             "用户配置",
@@ -913,6 +915,8 @@ fn large_directory_updates_and_case() {
     assert_eq!(ix.child(folder, "英雄.LUA"), None);
     let later = ix.insert(folder, "英雄.LUA", false);
     assert_eq!(ix.child(folder, "英雄.lua"), Some(later));
+    assert_eq!(ix.child(folder, "ICON1465.PNG"), Some(1467));
+    assert_eq!(ix.child(folder, "icon1465"), None);
     let other = ix.insert(0, "other", true);
     ix.insert(other, "test", false);
     for i in 0..600 {
@@ -925,6 +929,51 @@ fn large_directory_updates_and_case() {
     ix.remove(folder);
     assert_eq!(ix.child(0, "游戏"), None);
     assert!(lookup(&ix, "icon").is_empty());
+}
+
+#[test]
+fn scattered_siblings_prefer_exact_case() {
+    let mut ix = Index::new(r"C:\");
+    let mut last = 0;
+    for i in 0..2000 {
+        last = ix.insert(0, &format!("Folder{i}"), true);
+        ix.insert(last, "a.txt", false);
+    }
+    let other = ix.insert(0, "folder1999", true);
+    assert_eq!(ix.child(0, "Folder1999"), Some(last));
+    assert_eq!(ix.child(0, "folder1999"), Some(other));
+    assert_eq!(lookup(&ix, "C:/Folder1999/a"), [r"C:\Folder1999\a.txt"]);
+    ix.remove(other);
+    assert_eq!(ix.child(0, "folder1999"), Some(last));
+}
+
+#[test]
+fn pinyin_matches_dictionary() {
+    use pinyin::ToPinyin;
+    for c in char::MIN..=char::MAX {
+        assert_eq!(syllable(c), c.to_pinyin().map(|p| p.plain()), "{c:?}");
+    }
+}
+
+#[test]
+fn mixed_aliases_and_path_case_across_pages() {
+    let mut ix = Index::new(r"C:\");
+    ix.insert(0, &"a".repeat(507), false);
+    let folder = ix.insert(0, "AB中文Cd", true);
+    let name = "UI英雄😀Preview.LuA";
+    let file = ix.insert(folder, name, false);
+    ix.trim();
+    let path = r"C:\AB中文Cd\UI英雄😀Preview.LuA";
+    assert_eq!(ix.path(file), path);
+    assert_eq!(lookup(&ix, "uiyx😀pre"), [path]);
+    assert_eq!(lookup(&ix, "uiyingxiong😀preview ext:lua"), [path]);
+    assert_eq!(lookup(&ix, "uiyx😀preview.lua"), [path]);
+    assert_eq!(lookup(&ix, "C:/AB中文Cd/uiyx"), [path]);
+    assert!(ix.unchanged_file(file, name));
+    assert!(!ix.unchanged_file(file, "UI英雄😀preview.LuA"));
+    let matched = highlights(name, "uiyx😀pre");
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0], 0..9);
 }
 
 #[test]
@@ -1488,6 +1537,33 @@ fn absolute_folder_scope_is_exact_and_live() {
 }
 
 #[test]
+fn repeated_relative_queries_reuse_only_the_current_scope() {
+    let mut ix = Index::new(r"C:\");
+    let team = ix.insert(0, "Team", true);
+    ix.insert(team, "Hero.lua", false);
+    let other = ix.insert(0, "ArtTeam", true);
+    ix.insert(other, "Hero.txt", false);
+    for i in 0..256 {
+        let folder = ix.insert(0, &format!("Folder{i}"), true);
+        ix.insert(folder, "Other.txt", false);
+    }
+    assert_eq!(lookup(&ix, r"C:\Team\hero"), [r"C:\Team\Hero.lua"]);
+    assert_eq!(lookup(&ix, r"Team\he").len(), 2);
+    let polls = std::cell::Cell::new(0);
+    let hits = ix.search("Team/hero", || {
+        polls.set(polls.get() + 1);
+        polls.get() > 16
+    });
+    assert_eq!(hits.map(|h| h.len()), Some(2));
+    assert_eq!(lookup(&ix, r"C:\Team\hero"), [r"C:\Team\Hero.lua"]);
+    assert_eq!(lookup(&ix, r"Team\hero").len(), 2);
+    ix.remove(other);
+    assert_eq!(lookup(&ix, r"Team\hero"), [r"C:\Team\Hero.lua"]);
+    ix.insert(team, "Hero.png", false);
+    assert_eq!(lookup(&ix, r"Team\hero").len(), 2);
+}
+
+#[test]
 fn cached_folder_never_outlives_the_directory() {
     let mut ix = Index::new(r"C:\");
     let a = ix.insert(0, "Team", true);
@@ -1564,6 +1640,13 @@ fn bounded_and_exact_hit_wins() {
     let hits = lookup(&ix, "pic");
     assert_eq!(hits.len(), LIMIT);
     assert_eq!(hits[0], r"C:\PIC");
+    ix.insert(0, "皮城", false);
+    for i in 0..LIMIT {
+        ix.insert(0, &format!("pc_{i}"), false);
+    }
+    let prefix = lookup(&ix, "pc");
+    assert_eq!(prefix.len(), LIMIT);
+    assert!(prefix.iter().all(|p| p.starts_with(r"C:\pc_")));
 }
 
 fn memory() -> (usize, usize) {

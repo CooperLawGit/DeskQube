@@ -184,7 +184,36 @@ unsafe fn begin(r: RECT, bg: Option<u32>) -> bool {
     })
 }
 
-unsafe fn end(dc: HDC, r: RECT, opaque: bool) -> bool {
+pub unsafe fn blend(dc: HDC, r: RECT, src: HDC, opacity: u8) -> bool {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let blend = BLENDFUNCTION {
+        BlendOp: 0,
+        BlendFlags: 0,
+        SourceConstantAlpha: opacity,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    GdiAlphaBlend(dc, r.left, r.top, w, h, src, 0, 0, w, h, blend) != 0
+}
+
+// Keep a premultiplied copy so fading a static panel only requires one blend per frame.
+pub unsafe fn layer(w: i32, h: i32, paint: impl FnOnce(HDC, RECT)) -> Option<Bitmap> {
+    let (bmp, _) = Bitmap::section(w, h, null_mut())?;
+    let r = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    if ACTIVE.get().is_some() || !begin(r, None) {
+        return None;
+    }
+    ACTIVE.set(Some((bmp.dc, 0, 0)));
+    paint(bmp.dc, r);
+    ACTIVE.set(None);
+    end(bmp.dc, r, true, 255).then_some(bmp)
+}
+
+unsafe fn end(dc: HDC, r: RECT, opaque: bool, opacity: u8) -> bool {
     CACHE.with_borrow_mut(|slot| {
         let renderer = slot.as_mut().unwrap();
         renderer.target.PopAxisAlignedClip();
@@ -198,30 +227,28 @@ unsafe fn end(dc: HDC, r: RECT, opaque: bool) -> bool {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let src = renderer.canvas.dc;
         let drawn = if opaque {
-            BitBlt(dc, r.left, r.top, w, h, src, 0, 0, SRCCOPY)
+            BitBlt(dc, r.left, r.top, w, h, src, 0, 0, SRCCOPY) != 0
         } else {
-            let blend = BLENDFUNCTION {
-                BlendOp: 0,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            GdiAlphaBlend(dc, r.left, r.top, w, h, src, 0, 0, w, h, blend)
+            blend(dc, r, src, opacity)
         };
         GdiFlush();
-        drawn != 0
+        drawn
     })
 }
 
 pub unsafe fn batch(dc: HDC, r: RECT, bg: Option<u32>, paint: impl Fn()) {
-    if RectVisible(dc, &r) == 0 {
+    batch_alpha(dc, r, bg, 255, paint)
+}
+
+pub unsafe fn batch_alpha(dc: HDC, r: RECT, bg: Option<u32>, opacity: u8, paint: impl Fn()) {
+    if opacity == 0 || RectVisible(dc, &r) == 0 {
         return;
     }
     if ACTIVE.get().is_none() && begin(r, bg) {
         ACTIVE.set(Some((dc, r.left, r.top)));
         paint();
         ACTIVE.set(None);
-        if end(dc, r, bg.is_some()) {
+        if end(dc, r, bg.is_some(), opacity) {
             return;
         }
     }
@@ -264,7 +291,7 @@ unsafe fn draw(
             renderer.failed = true;
         }
     });
-    active.is_some() || end(dc, r, false)
+    active.is_some() || end(dc, r, false, 255)
 }
 pub unsafe fn rounded(dc: HDC, r: RECT, fill: u32, edge: u32, diameter: i32, opacity: u8) -> bool {
     draw(dc, r, |renderer, mut rect| {

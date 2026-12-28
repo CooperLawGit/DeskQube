@@ -435,7 +435,7 @@ pub unsafe fn shortcut(key: u32) -> String {
         }
     }
     if key & 255 == VK_OEM_3 as u32 {
-        name.push('·');
+        name.push('`');
         return name;
     }
     let scan = MapVirtualKeyW(key & 255, MAPVK_VK_TO_VSC) << 16;
@@ -864,7 +864,7 @@ pub unsafe fn decorate(c: HWND) {
     } else if class_is(c, "Static") && GetWindowLongW(c, GWL_STYLE) & 31 == 0 {
         SetWindowSubclass(c, Some(paint_control), LABEL, 0);
         return;
-    } else if !matches!(id, 1 | 2 | 12 | 18 | 30..=37 | 42 | 44..=47 | 50 | 76 | 79..=93 | 102..=117 | 136..=139 | 143..=145 | 214..=215 | 220 | 230..=236 | 240..=244 | 250..=261)
+    } else if !matches!(id, 1 | 2 | 12 | 18 | 30..=37 | 42 | 44..=47 | 50 | 76 | 79..=93 | 102..=117 | 136..=139 | 143..=144 | 214..=215 | 220 | 230..=236 | 240..=244 | 250..=261)
     {
         return;
     }

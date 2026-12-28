@@ -105,7 +105,9 @@ impl Index {
                 input.read_exact(&mut buf[..len])?;
                 sum.write(&buf[..len]);
                 let name = std::str::from_utf8(&buf[..len]).map_err(|_| invalid())?;
-                if name.contains(['\\', '/', ':', '\0']) || matches!(name, "." | "..") {
+                if matches!(name, "." | "..")
+                    || name.bytes().any(|b| matches!(b, b'\\' | b'/' | b':' | 0))
+                {
                     return Err(invalid());
                 }
                 let folder = tag & 0x8000 != 0;
