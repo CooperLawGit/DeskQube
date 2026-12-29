@@ -469,6 +469,7 @@ impl Editor {
             },
             entry: initial,
             dark: self.dark,
+            settings: StrokeSettings::new(&self.value),
             drawing: None,
         };
         loop {

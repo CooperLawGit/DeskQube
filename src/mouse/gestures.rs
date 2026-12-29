@@ -7,6 +7,8 @@ pub(crate) mod editor;
 #[cfg(test)]
 mod tests;
 
+const MAX_DIRECTIONS: usize = 32;
+const MAX_POINTS: usize = 1024;
 const DEFAULTS: &[(&str, &str, &str, &str)] = &[
     ("U", "UP", "向上翻页", "PageUp"),
     ("D", "DOWN", "向下翻页", "PageDown"),
@@ -115,7 +117,7 @@ pub(crate) fn valid(g: &Value) -> bool {
             || !names.insert(shape["Sign"].as_str())
             || !paths.insert(path)
             || path.is_empty()
-            || path.len() > 32
+            || path.len() > MAX_DIRECTIONS
             || !path.chars().all(|c| vector(c) != (0, 0))
             || path.as_bytes().windows(2).any(|v| v[0] == v[1])
         {
@@ -207,41 +209,99 @@ fn vector(dir: char) -> Point {
         .map_or((0, 0), |d| d.1)
 }
 
-pub(super) struct Stroke {
-    pub target: HWND,
+// Find the largest deviation from the finite line between the two endpoints.
+fn find_turn(a: Point, mid: &[Point], b: Point, turn: i32) -> Option<usize> {
+    if mid.is_empty() {
+        return None;
+    }
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let (x, y) = (f64::from(dx), f64::from(dy));
+    let length = x.hypot(y);
+    let (nx, ny) = (x / length.max(1.), y / length.max(1.));
+    let mut error2 = 0.;
+    let mut corner = None;
+    let (mut peak, mut peak_at) = (0., 0);
+    let mut backtrack = 0.;
+    let mut reversal = None;
+    for (i, p) in mid.iter().enumerate() {
+        let (u, v) = (f64::from(p.0 - a.0), f64::from(p.1 - a.1));
+        let t = (u * nx + v * ny).clamp(0., length);
+        // A stroke can double back inside its own segment without leaving the line.
+        if t > peak {
+            peak = t;
+            peak_at = i;
+        } else if peak - t > backtrack {
+            backtrack = peak - t;
+            reversal = Some(peak_at);
+        }
+        let d2 = (u - t * nx).powi(2) + (v - t * ny).powi(2);
+        if d2 > error2 {
+            error2 = d2;
+            corner = Some(i);
+        }
+    }
+    let min_leg = (length * 0.1).clamp(f64::from(turn), f64::from(turn) * 2.);
+    let bend = corner.filter(|&i| {
+        let short = f64::from(distance(a, mid[i]).min(distance(mid[i], b)));
+        // Allow a gentle bow without losing a sharp, shorter second leg.
+        short >= min_leg && error2 > (length * 0.17).min(short * 0.85).powi(2)
+    });
+    bend.or(reversal.filter(|_| backtrack >= min_leg))
+}
+
+// Fit a polyline on release. Only sustained bends should become extra directions.
+fn recognize(start: Point, points: &[Point], end: Point, step: i32, turn: i32) -> Option<String> {
+    let mut path = String::new();
+    let mut segments = vec![(start, points, end)];
+    while let Some((a, mid, b)) = segments.pop() {
+        let required = if path.is_empty() { step } else { turn };
+        if let Some(i) = find_turn(a, mid, b, turn).filter(|&i| distance(a, mid[i]) >= required) {
+            if segments.len() + path.len() + 2 > MAX_DIRECTIONS {
+                return None;
+            }
+            segments.push((mid[i], &mid[i + 1..], b));
+            segments.push((a, &mid[..i], mid[i]));
+            continue;
+        }
+        if distance(a, b) < required {
+            return None;
+        }
+        // Bias toward horizontal and vertical swipes up to about 32 degrees.
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let (x, y) = (dx.abs(), dy.abs());
+        let dir = (
+            if x * 8 <= y * 5 { 0 } else { dx.signum() },
+            if y * 8 <= x * 5 { 0 } else { dy.signum() },
+        );
+        let &(ch, _) = DIRECTIONS.iter().find(|d| d.1 == dir)?;
+        if !path.ends_with(ch) {
+            path.push(ch);
+        }
+    }
+    Some(path)
+}
+
+#[derive(Clone, Copy)]
+struct StrokeSettings {
     step: i32,
     turn: i32,
     timeout: u32,
-    anchor: Point,
-    last: Point,
-    time: u32,
-    sign: String,
-    pub moved: bool,
-    pub cancelled: bool,
-    trace: Option<Vec<Point>>,
-    extent: (Point, Point),
+    show_trace: bool,
     width: i32,
     color: u32,
     arrow: bool,
 }
 
-impl Stroke {
-    pub fn new(p: Point, time: u32, target: HWND, g: &Value) -> Self {
+impl StrokeSettings {
+    fn new(g: &Value) -> Self {
         let step = g["StartDistance"].as_i64().unwrap() as i32;
         let sensitivity = g["Sensitive"].as_i64().unwrap() as i32;
         Self {
-            target,
             step,
             turn: (step * (150 - sensitivity) / 100).max(1),
             timeout: g["Timeout"].as_u64().unwrap() as u32,
-            anchor: p,
-            last: p,
-            time,
-            sign: String::new(),
-            moved: false,
-            cancelled: false,
-            trace: (g["DrawTrace"] == true).then(Vec::new),
-            extent: (p, p),
+            show_trace: g["DrawTrace"] == true,
             width: g["TraceWidth"].as_i64().unwrap() as i32,
             color: if g["RandColor"] == true {
                 next_color(0)
@@ -251,85 +311,96 @@ impl Stroke {
             arrow: g["TraceArrow"] == true,
         }
     }
+    fn start(self, p: Point, time: u32, target: HWND) -> Stroke {
+        Stroke {
+            target,
+            settings: self,
+            start: p,
+            time,
+            moved: false,
+            cancelled: false,
+            trace: Vec::new(),
+            extent: (p, p),
+        }
+    }
+}
+
+pub(super) struct Stroke {
+    pub target: HWND,
+    settings: StrokeSettings,
+    start: Point,
+    time: u32,
+    pub moved: bool,
+    pub cancelled: bool,
+    trace: Vec<Point>,
+    extent: (Point, Point),
+}
+
+impl Stroke {
+    pub fn new(p: Point, time: u32, target: HWND, g: &Value) -> Self {
+        StrokeSettings::new(g).start(p, time, target)
+    }
     pub fn expired(&self, now: u32) -> bool {
-        now.wrapping_sub(self.time) >= self.timeout
+        now.wrapping_sub(self.time) >= self.settings.timeout
     }
 
     pub fn update(&mut self, p: Point, time: u32) {
         if self.cancelled {
             return;
         }
-        let (dx, dy) = (p.0 - self.anchor.0, p.1 - self.anchor.1);
-        let (x, y) = (dx.abs(), dy.abs());
-        let crossed = x.max(y) >= if self.moved { self.turn } else { self.step };
+        let crossed = distance(self.start, p) >= self.settings.step;
         if self.expired(time) {
             self.cancelled = self.moved || crossed;
             return;
         }
-        if p == self.last {
+        if p == self.trace.last().copied().unwrap_or(self.start) {
             return;
         }
-        self.last = p;
         self.time = time;
-        if let Some(points) = &mut self.trace {
-            if points.is_empty() {
-                points.push(self.anchor)
+        self.moved |= crossed;
+        if self.trace.len() == MAX_POINTS {
+            // Leave room for later turns without dropping the most recent point.
+            for i in 0..MAX_POINTS / 2 {
+                self.trace[i] = self.trace[2 * i + 1];
             }
-            if points.len() < 1024 && distance(p, *points.last().unwrap()) >= 3 {
-                points.push(p);
-                let ((l, t), (r, b)) = &mut self.extent;
-                *l = (*l).min(p.0);
-                *t = (*t).min(p.1);
-                *r = (*r).max(p.0);
-                *b = (*b).max(p.1);
-            }
+            self.trace.truncate(MAX_POINTS / 2);
         }
-        let dir = (
-            if x * 5 < y * 2 { 0 } else { dx.signum() },
-            if y * 5 < x * 2 { 0 } else { dy.signum() },
-        );
-        let Some(&(ch, _)) = DIRECTIONS.iter().find(|v| v.1 == dir) else {
-            return;
-        };
-        // Keep the extreme point for short reversals between samples.
-        if self.sign.ends_with(ch) {
-            self.anchor = p;
-        } else if crossed {
-            self.moved = true;
-            self.anchor = p;
-            if self.sign.len() >= 32 {
-                self.cancelled = true
-            } else {
-                self.sign.push(ch)
-            }
-        }
+        self.trace.push(p);
+        let ((l, t), (r, b)) = &mut self.extent;
+        *l = (*l).min(p.0);
+        *t = (*t).min(p.1);
+        *r = (*r).max(p.0);
+        *b = (*b).max(p.1);
     }
     pub fn click(&self) -> bool {
         !self.cancelled && !self.moved
     }
-    fn path(&self) -> Option<&str> {
-        (self.moved && !self.cancelled).then_some(&self.sign)
+    fn path(&self) -> Option<String> {
+        if !self.moved || self.cancelled {
+            return None;
+        }
+        let (&end, mid) = self.trace.split_last()?;
+        recognize(self.start, mid, end, self.settings.step, self.settings.turn)
     }
     pub fn bounds(&self) -> Option<Area> {
-        self.path()?;
-        self.trace.as_ref()?;
+        if !self.moved || self.cancelled || !self.settings.show_trace {
+            return None;
+        }
         let ((l, t), (r, b)) = self.extent;
-        let (x, y) = self.last;
-        let (l, t, r, b) = (l.min(x), t.min(y), r.max(x), b.max(y));
         Some(Area(l - 24, t - 24, r - l + 48, b - t + 48))
     }
     pub unsafe fn paint(&self, dc: HDC, x: i32, y: i32) {
-        let Some(points) = &self.trace else { return };
+        if !self.settings.show_trace {
+            return;
+        }
         draw_path(
             dc,
-            points
-                .iter()
-                .copied()
-                .chain([self.last])
+            std::iter::once(self.start)
+                .chain(self.trace.iter().copied())
                 .map(|(a, b)| (a - x, b - y)),
-            self.width,
-            self.color,
-            self.arrow,
+            self.settings.width,
+            self.settings.color,
+            self.settings.arrow,
         );
     }
 }
@@ -483,7 +554,7 @@ pub(crate) unsafe fn dispatch(owner: HWND) {
         return;
     }
     cancel(owner);
-    let Some(path) = stroke.path() else { return };
+    let path = stroke.path().unwrap_or_default();
     let result = APP.with(|a| {
         let app = a.try_borrow().ok()?;
         let app = app.as_ref().filter(|a| a.can_draw() && a.owner == owner)?;
@@ -493,12 +564,12 @@ pub(crate) unsafe fn dispatch(owner: HWND) {
         } else {
             actions::executable(target)?
         };
-        let rule = lookup(g, &exe, path);
+        let rule = lookup(g, &exe, &path);
         let known = g["Gestures"].as_array()?.iter().any(|v| v["Path"] == path);
-        let add = !known && g["AddMode"] == true;
+        let add = !path.is_empty() && !known && g["AddMode"] == true;
         let tip = if !add && g["DrawResult"] == true {
             let (text, ink) = match rule {
-                Some(r) => (r["Name"].as_str()?, stroke.color),
+                Some(r) => (r["Name"].as_str()?, stroke.settings.color),
                 None => (
                     if known {
                         "未绑定动作"
@@ -524,7 +595,7 @@ pub(crate) unsafe fn dispatch(owner: HWND) {
     };
     if add {
         if PostMessageW(owner, OPEN, 0, 0) != 0 {
-            NEW_PATH.set(Some(path.into()));
+            NEW_PATH.set(Some(path));
         }
         return;
     }

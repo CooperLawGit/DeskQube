@@ -43,10 +43,11 @@ fn release_dispatches_once_to_the_owner() {
         APP.set(Some(app));
         GESTURE.with_borrow_mut(|g| {
             g.owner = h;
-            let end = (p.0 - 60, p.1);
+            let end = (p.0 - 60, p.1 + 29);
             assert!(g.right_button(WM_RBUTTONDOWN, p, 100));
+            assert!(!g.right_button(WM_MOUSEMOVE, (p.0 - 17, p.1 + 14), 110));
             assert!(!g.right_button(WM_MOUSEMOVE, end, 120));
-            assert_eq!(g.stroke.as_ref().unwrap().path(), Some("L"));
+            assert_eq!(g.stroke.as_ref().unwrap().path().as_deref(), Some("L"));
             assert!(g.right_button(WM_RBUTTONUP, end, 130));
             assert!(!g.right_button(WM_RBUTTONUP, end, 140));
             assert!(
@@ -91,7 +92,7 @@ fn preset_paths_match_their_arrows_and_do_not_alias() {
                 s.update(p, 20);
             }
         }
-        assert_eq!(s.path(), Some(path), "{item}");
+        assert_eq!(s.path().as_deref(), Some(path), "{item}");
     }
 }
 
@@ -145,6 +146,202 @@ fn stroke() -> Stroke {
     Stroke::new((0, 0), 0, null_mut(), &defaults())
 }
 
+fn replay(cfg: &Value, points: &[Point]) -> Stroke {
+    let mut stroke = Stroke::new((0, 0), 0, null_mut(), cfg);
+    for (i, &p) in points.iter().enumerate() {
+        stroke.update(p, i as u32 + 1);
+    }
+    stroke
+}
+
+#[test]
+fn tilted_swipes_across_speeds_and_directions() {
+    let cfg = defaults();
+    let mut total = 0;
+    let mut correct = 0;
+    let mut wrong_actions = 0;
+    for expected in ["R", "L", "D", "U"] {
+        let expected_action = lookup(&cfg, "", expected).unwrap();
+        let (x, y) = vector(expected.chars().next().unwrap());
+        for length in [48, 110, 240, 480] {
+            for slope in [-55, -42, -23, 0, 23, 42, 55] {
+                for bow in [-8, 0, 8] {
+                    for stride in [1, 4, 11, 31] {
+                        let mut points = Vec::new();
+                        for d in (1..length).step_by(stride).chain([length]) {
+                            let jitter = if d == length { 0 } else { (d * 13 % 5) - 2 };
+                            let drift =
+                                (slope * d + bow * 4 * d * (length - d) / length) / 100 + jitter;
+                            points.push((x * d - y * drift, y * d + x * drift));
+                        }
+                        let stroke = replay(&cfg, &points);
+                        let path = stroke.path();
+                        total += 1;
+                        let action = path.as_deref().and_then(|p| lookup(&cfg, "", p));
+                        if action == Some(expected_action) {
+                            correct += 1;
+                        } else if action.is_some() {
+                            wrong_actions += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("tilted swipes: {correct}/{total}, wrong actions: {wrong_actions}");
+    assert_eq!((correct, wrong_actions), (1344, 0));
+}
+
+#[test]
+fn local_drift_does_not_turn_a_swipe_into_an_action_sequence() {
+    for show in [true, false] {
+        let mut cfg = defaults();
+        cfg["DrawTrace"] = show.into();
+        let cases: &[(&str, &[Point])] = &[
+            (
+                "U",
+                &[
+                    (-8, -10),
+                    (-16, -22),
+                    (-16, -39),
+                    (-13, -70),
+                    (-3, -98),
+                    (4, -112),
+                ],
+            ),
+            (
+                "D",
+                &[(2, 22), (10, 34), (22, 48), (28, 80), (24, 118), (29, 133)],
+            ),
+            (
+                "L",
+                &[
+                    (-10, 6),
+                    (-25, 10),
+                    (-55, 17),
+                    (-70, 11),
+                    (-105, 10),
+                    (-116, 16),
+                ],
+            ),
+            (
+                "R",
+                &[
+                    (20, -7),
+                    (40, -14),
+                    (52, -23),
+                    (74, -29),
+                    (97, -29),
+                    (103, -34),
+                ],
+            ),
+            ("D", &[(0, 55), (2, 80), (9, 86), (14, 92)]),
+            (
+                "L",
+                &[(-30, 1), (-63, -9), (-81, -17), (-94, -23), (-90, -22)],
+            ),
+        ];
+        for &(expected, points) in cases {
+            assert_eq!(
+                replay(&cfg, points).path().as_deref(),
+                Some(expected),
+                "{points:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn intentional_diagonals_corners_reversals_and_unknowns_stay_distinct() {
+    let cfg = defaults();
+    let cases: &[(&str, &[Point])] = &[
+        ("C", &[(21, 15), (45, 36), (67, 50), (106, 80)]),
+        ("Q", &[(-10, -12), (-31, -38), (-54, -69)]),
+        ("Z", &[(-16, 12), (-48, 39), (-72, 60)]),
+        ("E", &[(10, -11), (29, -32), (57, -69)]),
+        (
+            "DR",
+            &[(4, 30), (6, 57), (11, 67), (20, 73), (32, 76), (80, 78)],
+        ),
+        (
+            "UL",
+            &[(-1, -30), (-4, -59), (-8, -69), (-20, -77), (-72, -84)],
+        ),
+        (
+            "DU",
+            &[(1, 58), (4, 85), (10, 90), (14, 84), (18, 27), (19, 6)],
+        ),
+        ("RL", &[(30, 3), (85, 16), (97, 16), (83, 13), (22, 8)]),
+        ("DRU", &[(6, 70), (82, 76), (88, 12)]),
+        ("RC", &[(65, 0), (120, 55)]),
+        ("RDL", &[(78, -8), (83, 60), (6, 67)]),
+    ];
+    for &(expected, points) in cases {
+        assert_eq!(
+            replay(&cfg, points).path().as_deref(),
+            Some(expected),
+            "{points:?}"
+        );
+    }
+}
+
+#[test]
+fn short_hooks_and_boundary_moves_are_safe() {
+    let mut cfg = defaults();
+    assert_eq!(
+        replay(&cfg, &[(0, 80), (1, 120), (12, 121)])
+            .path()
+            .as_deref(),
+        Some("D")
+    );
+    assert_eq!(
+        replay(&cfg, &[(0, 80), (1, 120), (23, 121)])
+            .path()
+            .as_deref(),
+        Some("DR")
+    );
+    assert_eq!(replay(&cfg, &[(12, 0), (4, 4)]).path(), None);
+    assert_eq!(replay(&cfg, &[(10, 0)]).path().as_deref(), Some("R"));
+    assert!(replay(&cfg, &[(9, 9)]).click());
+    assert_eq!(
+        replay(&cfg, &[(0, -42), (0, 0)]).path().as_deref(),
+        Some("UD")
+    );
+    assert_eq!(replay(&cfg, &[(100, 60)]).path().as_deref(), Some("R"));
+    assert_eq!(replay(&cfg, &[(100, 70)]).path().as_deref(), Some("C"));
+    assert!(lookup(&cfg, "", "C").is_none());
+    cfg["Sensitive"] = 100.into();
+    assert_eq!(
+        replay(&cfg, &[(0, 60), (8, 60)]).path().as_deref(),
+        Some("DR")
+    );
+    assert_eq!(
+        replay(&cfg, &[(8, 0), (8, 60)]).path().as_deref(),
+        Some("D")
+    );
+    cfg["Sensitive"] = 0.into();
+    assert_eq!(
+        replay(&cfg, &[(0, 60), (8, 60)]).path().as_deref(),
+        Some("D")
+    );
+}
+
+#[test]
+fn long_swipes_keep_last_turn_and_reject_too_many_legs() {
+    let cfg = defaults();
+    let mut points = (1..=4000).map(|y| (y / 4, y)).collect::<Vec<_>>();
+    points.push((1120, 4000));
+    assert_eq!(replay(&cfg, &points).path().as_deref(), Some("DR"));
+    let reversals = (0..33)
+        .map(|i| (if i % 2 == 0 { 50 } else { 0 }, 0))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        replay(&cfg, &reversals[..32]).path().as_deref(),
+        Some("RL".repeat(16).as_str())
+    );
+    assert_eq!(replay(&cfg, &reversals).path(), None);
+}
+
 #[test]
 fn click_jitter_turns_and_unknown_paths() {
     let draw = |points: &[Point]| {
@@ -156,14 +353,23 @@ fn click_jitter_turns_and_unknown_paths() {
     };
     assert!(draw(&[]).click());
     assert!(draw(&[(3, 2), (-4, -6)]).click());
-    assert_eq!(draw(&[(-24, 0)]).path(), Some("L"));
-    assert_eq!(draw(&[(32, 1), (68, -4), (80, -2)]).path(), Some("R"));
-    assert_eq!(draw(&[(3, 38), (2, 68), (34, 70)]).path(), Some("DR"));
-    assert_eq!(draw(&[(60, 60)]).path(), Some("C"));
-    assert_eq!(draw(&[(0, 50), (50, 50), (50, 0)]).path(), Some("DRU"));
+    assert_eq!(draw(&[(-24, 0)]).path().as_deref(), Some("L"));
+    assert_eq!(
+        draw(&[(32, 1), (68, -4), (80, -2)]).path().as_deref(),
+        Some("R")
+    );
+    assert_eq!(
+        draw(&[(3, 38), (2, 68), (34, 70)]).path().as_deref(),
+        Some("DR")
+    );
+    assert_eq!(draw(&[(60, 60)]).path().as_deref(), Some("C"));
+    assert_eq!(
+        draw(&[(0, 50), (50, 50), (50, 0)]).path().as_deref(),
+        Some("DRU")
+    );
     let mut s = draw(&[(0, 50)]);
     s.update((40, 50), 1100);
-    assert_eq!(s.path(), None);
+    assert_eq!(s.path().as_deref(), None);
     assert!(!s.click());
 }
 
@@ -180,10 +386,19 @@ fn trace_bounds_benchmark() {
         std::hint::black_box(std::hint::black_box(&s).bounds());
     }
     println!("100k bounds, 1000 samples: {:?}", start.elapsed());
+    assert_eq!(s.path().as_deref(), Some("R"));
+    let start = Instant::now();
+    for _ in 0..10_000 {
+        std::hint::black_box(std::hint::black_box(&s).path());
+    }
+    println!(
+        "recognition per 1000-point swipe: {:?}",
+        start.elapsed() / 10_000
+    );
 }
 
 #[test]
-fn trace_bounds_include_corners_and_unsampled_endpoint() {
+fn trace_bounds_include_corners_and_endpoint() {
     let mut s = stroke();
     for (i, p) in [(-40, 0), (-40, 90), (100, 90), (100, -30), (102, -32)]
         .into_iter()
@@ -231,7 +446,7 @@ fn arrows_have_a_head_and_trace_can_be_disabled() {
             bmp.pixels().unwrap()
         };
         let arrow = paint(&s);
-        s.arrow = false;
+        s.settings.arrow = false;
         let line = paint(&s);
         assert_ne!(line[(-y * w - 50 - x) as usize], 0);
         // The start dot alone is wider than the line. Only the tip should gain pixels.
@@ -253,7 +468,7 @@ fn arrows_have_a_head_and_trace_can_be_disabled() {
     let mut s = Stroke::new((0, 0), 0, null_mut(), &g);
     s.update((-100, 0), 1);
     assert_eq!(s.bounds(), None);
-    assert_eq!(s.path(), Some("L"));
+    assert_eq!(s.path().as_deref(), Some("L"));
 }
 
 #[test]
@@ -266,6 +481,6 @@ fn short_second_leg_and_clock_wrap() {
             s.update((0, y), y as u32);
         }
         s.update(end, 60);
-        assert_eq!(s.path(), Some(path));
+        assert_eq!(s.path().as_deref(), Some(path));
     }
 }

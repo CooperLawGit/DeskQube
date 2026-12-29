@@ -112,6 +112,7 @@ fn gesture_pages_and_editors() {
                 pending: None,
                 shapes: g["Gestures"].as_array().unwrap().clone(),
                 dark: false,
+                settings: StrokeSettings::new(&state.borrow().value),
                 drawing: None,
             };
             let data = RefCell::new(&mut form);
@@ -159,9 +160,20 @@ fn gesture_pages_and_editors() {
             } else if kind == 12 {
                 let input = |m, x: isize, y: isize| SendDlgItemMessageW(h, 71, m, 0, x | (y << 16));
                 input(WM_LBUTTONDOWN, 10, 10);
+                input(WM_LBUTTONUP, 23, 10);
+                assert_eq!(data.borrow().entry["Path"], "", "start distance is 15 px");
+                input(WM_LBUTTONDOWN, 10, 10);
+                input(WM_MOUSEMOVE, 32, 22);
+                input(WM_LBUTTONUP, 80, 42);
+                assert_eq!(data.borrow().entry["Path"], "R");
+                input(WM_LBUTTONDOWN, 10, 10);
                 input(WM_MOUSEMOVE, 80, 10);
                 input(WM_LBUTTONUP, 80, 70);
                 assert_eq!(data.borrow().entry["Path"], "RD");
+                input(WM_LBUTTONDOWN, 10, 10);
+                input(WM_MOUSEMOVE, 28, 10);
+                input(WM_LBUTTONUP, 18, 10);
+                assert_eq!(data.borrow().entry["Path"], "", "discard invalid redraws");
             }
             if kind == 10 {
                 let choose = |i| {

@@ -132,6 +132,7 @@ pub(super) struct Form {
     pub entry: Value,
     pub shapes: Vec<Value>,
     pub dark: bool,
+    pub settings: StrokeSettings,
     pub drawing: Option<Stroke>,
     pub pending: Option<usize>,
 }
@@ -618,18 +619,19 @@ unsafe extern "system" fn record(
         if let Ok(mut form) = data.try_borrow_mut() {
             if m == WM_LBUTTONDOWN {
                 SetCapture(c);
-                let mut s = Stroke::new(p, now, c, &defaults());
-                s.step = 12;
-                s.turn = 12;
-                s.timeout = 3000;
-                form.drawing = Some(s);
+                let settings = StrokeSettings {
+                    show_trace: true,
+                    arrow: true,
+                    ..form.settings
+                };
+                form.drawing = Some(settings.start(p, now, c));
             } else if m == WM_CAPTURECHANGED {
                 form.drawing = None;
             } else if let Some(s) = &mut form.drawing {
                 s.update(p, now);
                 if m == WM_LBUTTONUP {
-                    if let Some(path) = s.path() {
-                        form.entry["Path"] = json!(path);
+                    if s.moved {
+                        form.entry["Path"] = s.path().unwrap_or_default().into();
                     }
                     form.drawing = None;
                     ReleaseCapture();
