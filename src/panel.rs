@@ -273,22 +273,22 @@ pub unsafe fn font(h: HWND, size: i32, weight: i32, icon: bool) -> HFONT {
         },
     )
 }
-unsafe fn scale(h: HWND, n: i32) -> i32 {
+pub(super) unsafe fn scale(h: HWND, n: i32) -> i32 {
     (n * GetDpiForWindow(h) as i32 + 48) / 96
 }
-struct Palette {
-    bg: u32,
-    surface: u32,
-    line: u32,
-    text: u32,
-    muted: u32,
-    blue: u32,
-    tint: u32,
-    field: u32,
-    off: u32,
-    warning: u32,
+pub(super) struct Palette {
+    pub bg: u32,
+    pub surface: u32,
+    pub line: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub blue: u32,
+    pub tint: u32,
+    pub field: u32,
+    pub off: u32,
+    pub warning: u32,
 }
-fn palette(dark: bool) -> Palette {
+pub(super) fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
             bg: 0x231b15,
@@ -386,6 +386,9 @@ pub unsafe fn background(h: HWND, dc: HDC, dark: bool) {
     if IsDlgButtonChecked(h, 104) != 0 {
         divider(105);
         divider(205);
+    } else if IsDlgButtonChecked(h, 105) != 0 {
+        divider(107);
+        divider(244);
     } else if IsDlgButtonChecked(h, 103) != 0 {
         divider(79);
         divider(247);
@@ -412,14 +415,14 @@ pub unsafe fn control_color(c: HWND, dc: HDC, dark: bool) -> isize {
         match id {
             158 => p.warning,
             140 | 99 => p.blue,
-            38 | 49 | 51 | 69 | 130 | 142 | 150..=169 | 216 | 245 | 246 => p.muted,
+            38 | 49 | 51 | 69 | 130 | 142 | 150..=169 | 177..=178 | 216 | 245 | 246 => p.muted,
             _ => p.text,
         },
     );
     SetDCBrushColor(dc, bg);
     GetStockObject(DC_BRUSH) as isize
 }
-unsafe fn caption(h: HWND) -> String {
+pub(super) unsafe fn caption(h: HWND) -> String {
     let mut buf = [0; 96];
     let len = GetWindowTextW(h, buf.as_mut_ptr(), 96);
     String::from_utf16_lossy(&buf[..len as usize])
@@ -571,7 +574,7 @@ pub unsafe fn draw(c: HWND, dc: HDC, cfg: &Settings, focus: bool) {
                 false,
             );
         }
-        12 | 30..=32 | 34 | 110..=117 | 42 | 44 | 45 | 136..=139 | 220 | 230..=236 => {
+        12 | 30..=32 | 34 | 110..=118 | 42 | 44 | 45 | 136..=139 | 220 | 230..=236 => {
             let switch = is_switch(id);
             let x = (r.right - px(SWITCH_WIDTH)).max(0);
             if switch {
@@ -811,13 +814,13 @@ pub unsafe fn draw(c: HWND, dc: HDC, cfg: &Settings, focus: bool) {
     }
     RestoreDC(dc, saved);
 }
-unsafe fn class_is(c: HWND, class: &str) -> bool {
+pub(super) unsafe fn class_is(c: HWND, class: &str) -> bool {
     let mut buf = [0; 16];
     let n = GetClassNameW(c, buf.as_mut_ptr(), 16);
     buf[..n as usize].iter().copied().eq(class.encode_utf16())
 }
 fn is_switch(id: i32) -> bool {
-    matches!(id,12|30..=32|34|110..=117)
+    matches!(id,12|30..=32|34|110..=118)
 }
 fn remaining_motion(start: usize, now: u32) -> f32 {
     if start == 0 {
@@ -864,7 +867,7 @@ pub unsafe fn decorate(c: HWND) {
     } else if class_is(c, "Static") && GetWindowLongW(c, GWL_STYLE) & 31 == 0 {
         SetWindowSubclass(c, Some(paint_control), LABEL, 0);
         return;
-    } else if !matches!(id, 1 | 2 | 12 | 18 | 30..=37 | 42 | 44..=47 | 50 | 76 | 79..=93 | 102..=117 | 136..=139 | 143..=144 | 214..=215 | 220 | 230..=236 | 240..=244 | 250..=261)
+    } else if !matches!(id, 1 | 2 | 12 | 18 | 30..=37 | 42 | 44..=47 | 50 | 76 | 79..=93 | 102..=118 | 136..=139 | 143..=144 | 172..=175 | 214..=215 | 220 | 230..=236 | 240..=244 | 250..=261)
     {
         return;
     }

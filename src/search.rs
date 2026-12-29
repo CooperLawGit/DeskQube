@@ -1,5 +1,6 @@
 mod explorer;
 mod index;
+mod journal;
 mod view;
 mod watch;
 mod worker;

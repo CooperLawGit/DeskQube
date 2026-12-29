@@ -39,8 +39,28 @@ fn hashes(p: &[u32], w: usize) -> Vec<u64> {
         })
         .collect()
 }
+struct Frame {
+    bitmap: Bitmap,
+    bits: *mut u32,
+}
+impl Frame {
+    unsafe fn new(w: i32, h: i32) -> Option<Self> {
+        let (bitmap, bits) = Bitmap::section(w, h, null_mut())?;
+        Some(Self { bitmap, bits })
+    }
+
+    unsafe fn read(&mut self, src: HDC, x: i32, y: i32, rop: u32) -> Option<&[u32]> {
+        let Bitmap { dc, w, h, .. } = self.bitmap;
+        if BitBlt(dc, 0, 0, w, h, src, x, y, rop) == 0 || GdiFlush() == 0 {
+            return None;
+        }
+        // The top-down DIB owns these pixels until the next capture.
+        Some(std::slice::from_raw_parts(self.bits, (w * h) as usize))
+    }
+}
 pub struct Scroll {
     area: Area,
+    frame: Frame,
     pixels: Vec<u32>,
     undo: Vec<usize>,
     rows: Vec<u64>,
@@ -48,10 +68,54 @@ pub struct Scroll {
     pub h: HWND,
 }
 #[test]
+fn scroll_frame_and_alignment() {
+    unsafe {
+        let pixels = (0..128 * 100).collect::<Vec<u32>>();
+        let src = Bitmap::from_pixels(128, &pixels).unwrap();
+        let mut frame = Frame::new(100, 64).unwrap();
+        let a = frame.read(src.dc, 8, 0, SRCCOPY).unwrap();
+        assert_eq!(a[0], 8);
+        let rows = hashes(a, 100);
+        let b = frame.read(src.dc, 8, 22, SRCCOPY).unwrap();
+        assert_eq!(b[6399], 85 * 128 + 107);
+        assert_eq!(shift(&rows, &rows), Some(0));
+        assert_eq!(shift(&rows, &hashes(b, 100)), Some(22));
+        assert_eq!(shift(&rows, &[0; 64]), None);
+        let striped = (0..64).map(|i| i % 2).collect::<Vec<_>>();
+        let mut reversed = striped.clone();
+        reversed.reverse();
+        assert_eq!(shift(&striped, &reversed), None);
+        assert!(Frame::new(8000, 5000).is_none());
+        assert!(frame.read(null_mut(), 0, 0, SRCCOPY).is_none());
+    }
+}
+
+#[test]
+#[ignore = "offscreen 4K scrolling capture and row hashes"]
+fn scroll_frame_benchmark() {
+    unsafe {
+        let src = Bitmap::from_pixels(3840, &vec![0x123456; 3840 * 2160]).unwrap();
+        let mut frame = Frame::new(3840, 2160).unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..31 {
+            let start = std::time::Instant::now();
+            let pixels = frame.read(src.dc, 0, 0, SRCCOPY).unwrap();
+            let rows = hashes(pixels, 3840);
+            samples.push(start.elapsed());
+            assert_eq!(rows.len(), 2160);
+            assert_ne!(rows[100], 0);
+        }
+        samples.sort();
+        println!("4K frame p50 {:?} p95 {:?}", samples[15], samples[29]);
+    }
+}
+
+#[test]
 fn scroll_preview_preserves_pixels() {
     unsafe {
         let mut s = Scroll {
             area: Area(0, 0, 96, 128),
+            frame: Frame::new(96, 128).unwrap(),
             pixels: vec![0x377cbd; 96 * 128],
             undo: vec![],
             rows: vec![],
@@ -78,6 +142,7 @@ impl Scroll {
         let p = b.pixels()?;
         let mut s = Box::new(Self {
             area: a,
+            frame: Frame::new(a.2, a.3)?,
             rows: hashes(&p, a.2 as usize),
             pixels: p,
             undo: vec![],
@@ -143,11 +208,19 @@ impl Scroll {
         InvalidateRect(GetDlgItem(self.h, 10), null(), 1);
     }
     unsafe fn tick(&mut self) {
-        let Some(p) = Bitmap::capture(self.area).and_then(|b| b.pixels()) else {
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return self.status("捕获失败");
+        }
+        let pixels = self
+            .frame
+            .read(screen, self.area.0, self.area.1, SRCCOPY | CAPTUREBLT);
+        ReleaseDC(null_mut(), screen);
+        let Some(p) = pixels else {
             return self.status("捕获失败");
         };
         let w = self.area.2 as usize;
-        let next = hashes(&p, w);
+        let next = hashes(p, w);
         if self.last == next {
             return;
         }

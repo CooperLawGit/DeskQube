@@ -8,6 +8,64 @@ enum Clip {
 }
 
 #[test]
+#[ignore = "filter 16 MiB of clipboard text without reading the system clipboard"]
+fn history_filter_benchmark() {
+    unsafe {
+        let mut clips = History::default();
+        for i in 0..64 {
+            clips.items.push((
+                false,
+                Clip::Text(format!("{}Entry{i}", "Abcd0123".repeat(32768))),
+            ));
+        }
+        let h = CreateDialogParamW(
+            GetModuleHandleW(null()),
+            4 as _,
+            null_mut(),
+            Some(dialog),
+            &mut clips as *mut _ as isize,
+        );
+        assert!(!h.is_null());
+        for (q, count) in [("eNTRY63", 1), ("abc", 64), ("配置", 0)] {
+            SetDlgItemTextW(h, 10, wide(q).as_ptr());
+            let mut samples = Vec::new();
+            for _ in 0..21 {
+                let start = std::time::Instant::now();
+                clips.refresh(h);
+                samples.push(start.elapsed());
+                assert_eq!(SendDlgItemMessageW(h, 11, LB_GETCOUNT, 0, 0), count);
+            }
+            samples.sort();
+            println!("filter {q} p50 {:?} p95 {:?}", samples[10], samples[19]);
+        }
+        DestroyWindow(h);
+    }
+}
+
+#[test]
+fn clipboard_matches_mixed_case_and_unicode() {
+    for text in [
+        "",
+        "Entry123",
+        "甲École2026",
+        "İstanbul",
+        "ΟΣ",
+        "ABC中文",
+        &"A".repeat(4096),
+    ] {
+        for query in [
+            "", "entry", "y123", "éco", "i", "ος", "中文", "bc中", "aaaab", "a",
+        ] {
+            assert_eq!(
+                matches_text(text, query),
+                text.to_lowercase().contains(query),
+                "{text} {query}"
+            );
+        }
+    }
+}
+
+#[test]
 fn clipboard_dialog_renders_filtered_items() {
     unsafe {
         let mut clips = History::default();
@@ -44,6 +102,29 @@ fn clipboard_dialog_renders_filtered_items() {
         DestroyWindow(h);
     }
 }
+fn matches_text(text: &str, query: &str) -> bool {
+    let Some(&first) = query.as_bytes().first() else {
+        return true;
+    };
+    if !text.is_ascii() {
+        return text.to_lowercase().contains(query);
+    }
+    if !query.is_ascii() || text.len() < query.len() {
+        return false;
+    }
+    let starts = &text.as_bytes()[..=text.len() - query.len()];
+    for (n, i) in memchr::memchr2_iter(first, first.to_ascii_uppercase(), starts).enumerate() {
+        // Avoid repeated comparisons when the first letter is very common.
+        if n == 16 {
+            return text[i..].to_ascii_lowercase().contains(query);
+        }
+        if text[i..i + query.len()].eq_ignore_ascii_case(query) {
+            return true;
+        }
+    }
+    false
+}
+
 impl Clip {
     fn bytes(&self) -> usize {
         match self {
@@ -112,26 +193,33 @@ impl History {
         let mut buf = [0; 256];
         let n = GetDlgItemTextW(h, 10, buf.as_mut_ptr(), 256);
         let q = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
-        SendDlgItemMessageW(h, 11, LB_RESETCONTENT, 0, 0);
+        let list = GetDlgItem(h, 11);
+        SendMessageW(list, WM_SETREDRAW, 0, 0);
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
         for (i, (fixed, v)) in self.items.iter().enumerate() {
+            if matches!(v, Clip::Text(t) if !matches_text(t, &q)) {
+                continue;
+            }
             let mut s = v.title();
-            if !q.is_empty()
-                && !match v {
-                    Clip::Text(t) => t.to_lowercase().contains(&q),
-                    _ => s.contains(&q),
-                }
-            {
+            if matches!(v, Clip::Image(..)) && !s.contains(&q) {
                 continue;
             }
             if *fixed {
                 s.insert_str(0, "★ ")
             }
-            let row = SendDlgItemMessageW(h, 11, LB_ADDSTRING, 0, wide(&s).as_ptr() as isize);
+            let row = SendMessageW(list, LB_ADDSTRING, 0, wide(&s).as_ptr() as isize);
             if row >= 0 {
-                SendDlgItemMessageW(h, 11, LB_SETITEMDATA, row as usize, i as isize);
+                SendMessageW(list, LB_SETITEMDATA, row as usize, i as isize);
             }
         }
-        SendDlgItemMessageW(h, 11, LB_SETCURSEL, 0, 0);
+        SendMessageW(list, LB_SETCURSEL, 0, 0);
+        SendMessageW(list, WM_SETREDRAW, 1, 0);
+        RedrawWindow(
+            list,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME,
+        );
     }
     pub unsafe fn show(&mut self, h: HWND, target: HWND) -> Option<Pin> {
         let id = DialogBoxParamW(

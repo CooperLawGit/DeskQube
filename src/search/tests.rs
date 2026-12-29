@@ -2,6 +2,130 @@ use super::index::*;
 use std::time::Instant;
 
 #[test]
+fn long_queries_keep_scope_and_ranking_across_pages() {
+    let mut ix = Index::new(r"E:\");
+    let a = ix.insert(0, "Only", true);
+    let b = ix.insert(0, "Other", true);
+    let prefix = "CommonAsset_Texture_Sprite_Prefab_Configuration_Hero_";
+    for i in 0..5000 {
+        ix.insert(a, &format!("{prefix}{i:05}.png"), false);
+    }
+    let name = format!("{prefix}英雄Test.Png");
+    let id = ix.insert(a, &name, false);
+    ix.insert(b, &name, false);
+    let path = ix.path(id);
+    for suffix in ["英雄test", "YXTEST", "yingxiongtest"] {
+        assert_eq!(
+            lookup(&ix, &format!(r"Only\{prefix}{suffix}")),
+            [path.as_str()]
+        );
+    }
+    assert_eq!(ix.child(a, &name), Some(id));
+    let stop = std::cell::Cell::new(0);
+    let result = ix.search(&format!("{prefix}absent"), || {
+        stop.set(stop.get() + 1);
+        stop.get() > 1
+    });
+    assert!(result.is_none() && stop.get() > 1);
+}
+
+#[test]
+#[ignore = "long asset names with a shared prefix"]
+fn long_name_benchmark() {
+    let mut ix = Index::new(r"E:\");
+    let mut name = String::new();
+    for i in 0..300_000 {
+        name = format!("Sprites_UnityProject_Panels_Character_Default_Thumbnail_{i:06}.png");
+        ix.insert(0, &name, false);
+    }
+    ix.trim();
+    let mut times = Vec::new();
+    for _ in 0..31 {
+        let start = Instant::now();
+        assert_eq!(lookup(&ix, &name), [ix.path(300_000)]);
+        times.push(start.elapsed());
+    }
+    times.sort();
+    println!("long asset p50 {:?} p95 {:?}", times[15], times[29]);
+}
+
+#[test]
+fn empty_and_legacy_caches_load_and_rebuild_safely() {
+    let path = std::env::current_exe()
+        .unwrap()
+        .with_extension("empty-test.idx");
+    assert!(!path.exists());
+    let mut ix = Index::new(r"D:\Cache");
+    ix.save(&path, || false).unwrap();
+    let mut restored = Index::load(&path, &ix.root, 1 << 20, || false).unwrap();
+    assert_eq!(restored.len(), 0);
+    restored.insert(0, "测试.txt", false);
+    assert_eq!(lookup(&restored, "cs"), [r"D:\Cache\测试.txt"]);
+    drop(restored);
+    ix.insert(0, "Legacy英雄.lua", false);
+    ix.write_snapshot(std::fs::File::create(&path).unwrap(), || false)
+        .unwrap();
+    let legacy = Index::load(&path, &ix.root, 1 << 20, || false).unwrap();
+    assert_eq!(lookup(&legacy, "legacyyx"), [r"D:\Cache\Legacy英雄.lua"]);
+    legacy.save(&path, || false).unwrap();
+    let next = Index::load(&path, &ix.root, 1 << 20, || false).unwrap();
+    assert_eq!(
+        lookup(&next, "legacyyingxiong"),
+        [r"D:\Cache\Legacy英雄.lua"]
+    );
+    drop(next);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn mapped_cache_survives_appends_deletions_and_replacement() {
+    let path = std::env::current_exe()
+        .unwrap()
+        .with_extension("mapped-test.idx");
+    assert!(!path.exists());
+    let mut ix = Index::new(r"D:\Docs");
+    let folder = ix.insert(0, "测试", true);
+    ix.insert(folder, "Hero英雄.Lua", false);
+    let gone = ix.insert(0, "secret-removed.txt", false);
+    ix.remove(gone);
+    ix.save(&path, || false).unwrap();
+    let open = |root| Index::load(&path, root, 8 << 20, || false);
+    assert!(open(r"D:\other").is_err());
+    assert!(Index::load(&path, &ix.root, 64, || false).is_err());
+    assert!(Index::load(&path, &ix.root, 8 << 20, || true).is_err());
+    let mut restored = open(&ix.root).unwrap();
+    assert_eq!(lookup(&restored, "heroyx"), [r"D:\Docs\测试\Hero英雄.Lua"]);
+    assert_eq!(restored.len(), 2);
+    assert!(!std::fs::read(&path)
+        .unwrap()
+        .windows(14)
+        .any(|w| w == b"secret-removed"));
+    for i in 0..4096 {
+        restored.insert(folder, &format!("配置Item{i}.Txt"), false);
+    }
+    restored.save(&path, || false).unwrap();
+    let next = open(&ix.root).unwrap();
+    assert_eq!(
+        lookup(&next, r"D:\Docs\测试\pzitem4095"),
+        [r"D:\Docs\测试\配置Item4095.Txt"]
+    );
+    assert_eq!(lookup(&restored, "heroyingxiong").len(), 1);
+    drop(next);
+    drop(restored);
+    let mut buf = std::fs::read(&path).unwrap();
+    let last = buf.len() - 1;
+    for at in [0, 16, buf.len() / 2, last] {
+        buf[at] ^= 1;
+        std::fs::write(&path, &buf).unwrap();
+        assert!(open(&ix.root).is_err());
+        buf[at] ^= 1;
+    }
+    std::fs::write(&path, &buf[..last]).unwrap();
+    assert!(open(&ix.root).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn snapshot_roundtrip_and_damage() {
     let mut ix = Index::new(r"C:\项目");
     let parent = ix.insert(0, "Ui", true);
@@ -102,9 +226,57 @@ fn reconcile_case_sensitive_siblings() {
 }
 
 #[test]
+fn cached_directory_handles_reordering_after_matching_prefix() {
+    let mut ix = Index::new(r"D:\");
+    let ids = ["B.txt", "a.txt", "c.txt", "A.txt", "d.txt"].map(|name| ix.insert(0, name, false));
+    let mut previous = ix.directory(0);
+    for i in [0, 3, 1, 2] {
+        let path = ix.path(ids[i]);
+        let name = &path[ix.root.len()..];
+        assert_eq!(ix.take_cached(&mut previous, name), Some(ids[i]));
+        assert_eq!(ix.take_cached(&mut previous, name), None);
+    }
+    ix.remove_missing(previous);
+    assert_eq!(ix.len(), 4);
+    assert!(!ix.active(ids[4]));
+}
+
+#[test]
+#[ignore = "validate cached entries in a large directory"]
+fn cache_lookup_benchmark() {
+    let mut ix = Index::new(r"D:\");
+    let mut entries = (0..50_000)
+        .map(|i| {
+            let name = format!("Ui_英雄_{i:05}.lua");
+            (ix.insert(0, &name, false), name)
+        })
+        .collect::<Vec<_>>();
+    ix.trim();
+    for order in ["original", "reversed"] {
+        let mut times = Vec::new();
+        for _ in 0..11 {
+            let start = Instant::now();
+            let mut previous = ix.directory(0);
+            for (id, name) in &entries {
+                assert_eq!(ix.take_cached(&mut previous, name), Some(*id));
+            }
+            ix.remove_missing(previous);
+            times.push(start.elapsed());
+            assert_eq!(ix.len(), entries.len());
+        }
+        times.sort();
+        println!(
+            "50k cached entries ({order}) p50 {:?} p95 {:?}",
+            times[5], times[10]
+        );
+        entries.reverse();
+    }
+}
+
+#[test]
 fn filter_crosses_byte_and_page_edges() {
     for edge in [1024, 65536, 131072] {
-        for delta in 0..16 {
+        for delta in 0..=24 {
             let mut ix = Index::new(r"E:\");
             let pad = edge - delta - 1;
             for _ in 0..pad / 200 {
@@ -114,7 +286,15 @@ fn filter_crosses_byte_and_page_edges() {
                 ix.insert(0, &"a".repeat(pad % 200 - 1), false);
             }
             ix.insert(0, "素材英雄1234.png", false);
-            for q in ["素材英雄1234.png", "材英雄1234", "ext:png", "英雄", "scyx"] {
+            for q in [
+                "素材英雄1234.png",
+                "材英雄1234",
+                "ext:png",
+                "英雄",
+                "scyx",
+                "pn",
+                "34",
+            ] {
                 assert_eq!(
                     lookup(&ix, q),
                     [r"E:\素材英雄1234.png"],
@@ -123,6 +303,51 @@ fn filter_crosses_byte_and_page_edges() {
             }
         }
     }
+}
+
+#[test]
+fn alias_filter_crosses_blocks_and_tracks_live_changes() {
+    let mut ix = Index::new(r"D:\");
+    let dir = ix.insert(0, "Docs", true);
+    // Each 英 contributes seven bytes including the two terminators.
+    for edge in [1024, 65536, 131072] {
+        let mut test = Index::new(&ix.root);
+        let mut size = 1;
+        while size + 7 < edge {
+            test.insert(0, "英", false);
+            size += 7;
+        }
+        test.trim();
+        let file = test.insert(0, "Ui英雄配置表_12345678901234567890.XLSX", false);
+        for q in [
+            "uiyxpzb_123456789",
+            "uiyingxiongpeizhibiao_12345678901234567890.xlsx",
+            "xiongpei ext:xlsx",
+            "yx",
+            "iy",
+            "gp",
+            "ui",
+            "45",
+        ] {
+            assert_eq!(lookup(&test, q), [test.path(file)], "{edge} {q}");
+        }
+        test.remove(file);
+        assert!(lookup(&test, "uiyx").is_empty());
+    }
+    for i in 0..LIMIT + 1 {
+        ix.insert(dir, &format!("英雄配置_{i}.txt"), false);
+    }
+    ix.trim();
+    ix.insert(0, "英雄配置", false);
+    let exact = ix.insert(dir, "英雄配置", false);
+    for q in [r"Docs\yxpz", r"Docs\yingxiongpeizhi"] {
+        let paths = lookup(&ix, q);
+        assert_eq!(paths.len(), LIMIT);
+        assert_eq!(paths[0], ix.path(exact));
+        assert!(paths.iter().all(|p| p.starts_with(r"D:\Docs\")));
+    }
+    ix.remove(dir);
+    assert_eq!(lookup(&ix, "yxpz"), [r"D:\英雄配置"]);
 }
 
 #[test]
@@ -1097,6 +1322,8 @@ fn chinese_names_benchmark() {
         ("yxpzb_199999", 1),
         ("yingxiongpeizhibiao_199999", 1),
         ("yingxiong", 100),
+        ("英 ext:xlsx", 100),
+        ("yx", 100),
         ("missing", 0),
     ] {
         let mut times = Vec::new();
@@ -1631,6 +1858,18 @@ fn result_path_benchmark() {
 }
 
 #[test]
+fn suffix_search_keeps_late_shorter_prefixes() {
+    let mut ix = Index::new(r"D:\");
+    for i in 0..8000 {
+        ix.insert(0, &format!("英雄配置表_{i}.xlsx"), false);
+    }
+    let shortest = ix.insert(0, "英.xlsx", false);
+    let rows = lookup(&ix, "英 ext:xlsx");
+    assert_eq!(rows.len(), LIMIT);
+    assert_eq!(rows[0], ix.path(shortest));
+}
+
+#[test]
 fn bounded_and_exact_hit_wins() {
     let mut ix = Index::new(r"C:\");
     for i in 0..500 {
@@ -1709,6 +1948,8 @@ fn five_million() {
         ("ui_hero_31415.lua", 1),
         ("配置", LIMIT),
         ("英", LIMIT),
+        ("yx", LIMIT),
+        ("zz", 0),
         ("yxpzb", LIMIT),
         ("yingxiong", LIMIT),
         ("ext:lua", LIMIT),
@@ -1757,10 +1998,10 @@ fn five_million() {
         memory().0.saturating_sub(baseline.0)
     );
     let t = Instant::now();
-    let input = std::io::BufReader::with_capacity(128 * 1024, std::fs::File::open(&path).unwrap());
-    let restored = Index::read_snapshot(input, r"E:\", 300_000_000, || false).unwrap();
+    let restored = Index::load(&path, r"E:\", 300_000_000, || false).unwrap();
     assert_eq!(restored.len(), 5_000_000);
     assert_eq!(lookup(&restored, "yxpzb").len(), LIMIT);
     println!("snapshot restored and queried in {:?}", t.elapsed());
+    drop(restored);
     std::fs::remove_file(path).unwrap();
 }

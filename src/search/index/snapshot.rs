@@ -1,9 +1,10 @@
 use super::Index;
+#[cfg(test)]
+use std::io::Write;
 use std::{
     collections::VecDeque,
     hash::{DefaultHasher, Hasher},
-    io::{self, BufWriter, Read, Write},
-    path::Path,
+    io::{self, Read},
 };
 
 // Store only live names in breadth-first order. Rebuild offsets and filters locally.
@@ -15,14 +16,7 @@ fn invalid() -> io::Error {
 }
 
 impl Index {
-    pub fn save(&self, path: &Path, stop: impl FnMut() -> bool) -> io::Result<()> {
-        crate::write_atomic(path, |file| {
-            let mut out = BufWriter::with_capacity(128 * 1024, file);
-            self.write_snapshot(&mut out, stop)?;
-            out.flush()
-        })
-    }
-
+    #[cfg(test)]
     pub fn write_snapshot(
         &self,
         mut out: impl Write,

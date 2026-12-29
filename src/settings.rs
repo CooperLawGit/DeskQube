@@ -1,4 +1,5 @@
 use super::*;
+use mouse::gestures;
 pub(crate) mod shortcuts;
 use serde_json::{json, Value};
 use std::{
@@ -63,6 +64,7 @@ impl Default for Settings {
         for (key, _, _, default) in keys::ALL {
             v["LocalKeys"][key] = json!(default);
         }
+        v["MouseGesture"] = gestures::defaults();
         for (key, _) in TOOLS {
             v[key] = json!({"Enabled":false});
         }
@@ -183,6 +185,7 @@ unsafe fn enable_tools(h: HWND) {
     EnableWindow(GetDlgItem(h, 129), checked(117) as i32);
 }
 unsafe fn load_tool_controls(h: HWND, c: &Settings) {
+    CheckDlgButton(h, 118, (c.0["MouseGesture"]["Enabled"] == true) as u32);
     for (i, (name, vk)) in TOOLBAR_KEYS.iter().enumerate() {
         SendDlgItemMessageW(h, 171, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
         if *vk == c.toolbar_key().1 {
@@ -212,6 +215,7 @@ unsafe fn load_tool_controls(h: HWND, c: &Settings) {
     enable_tools(h);
 }
 unsafe fn save_tool_controls(h: HWND, c: &mut Settings) -> bool {
+    c.0["MouseGesture"]["Enabled"] = json!(IsDlgButtonChecked(h, 118) != 0);
     let n = GetDlgItemInt(h, 133, null_mut(), 0);
     if !(1..=200).contains(&n)
         || (IsDlgButtonChecked(h, 114) != 0
@@ -474,6 +478,9 @@ impl Settings {
         Ok(cfg)
     }
     fn valid(&self) -> bool {
+        if !gestures::valid(&self.0["MouseGesture"]) {
+            return false;
+        }
         if keys::ALL.iter().any(|&(name, _, cmd, _)| {
             !self.0["LocalKeys"][name]
                 .as_u64()
@@ -908,6 +915,10 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
         );
         show_tab(h, 104);
         mode_hint(h);
+        if gestures::NEW_PATH.with_borrow(|p| p.is_some()) {
+            show_tab(h, 105);
+            PostMessageW(h, WM_COMMAND, 173, 0);
+        }
         for id in [13, 14, 15, 16, 61, 63, 74, 128, 133] {
             SendDlgItemMessageW(h, id, EM_SETMARGINS, 3, 8 | (8 << 16));
         }
@@ -923,6 +934,14 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
         }
         102..=109 if w >> 16 == 0 => show_tab(h, w as i32),
         240..=244 if w >> 16 == 0 => shortcuts::refresh(h, w == 244),
+        172..=175 if !data.is_null() && w >> 16 == 0 => {
+            let dark = panel::dark((*data).theme());
+            let mut g = (&mut *data).0["MouseGesture"].take();
+            g["Enabled"] = json!(IsDlgButtonChecked(h, 118) != 0);
+            let g = gestures::editor::show(h, g, w - 172, dark);
+            CheckDlgButton(h, 118, (g["Enabled"] == true) as u32);
+            (&mut *data).0["MouseGesture"] = g;
+        }
         230..=236 if w >> 16 == 0 => {
             SendDlgItemMessageW(h, w as i32 - 120, BM_CLICK, 0, 0);
         }
@@ -1068,6 +1087,9 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
 }
 
 pub unsafe fn file(h: HWND, save: bool) -> Option<String> {
+    choose_file(h, save, "图片\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0")
+}
+pub(crate) unsafe fn choose_file(h: HWND, save: bool, open_filter: &str) -> Option<String> {
     let mut buf = [0u16; 32768];
     let mut o: OPENFILENAMEW = zeroed();
     o.lStructSize = size_of::<OPENFILENAMEW>() as u32;
@@ -1081,7 +1103,7 @@ pub unsafe fn file(h: HWND, save: bool) -> Option<String> {
         wide("PNG\0*.png\0JPEG\0*.jpg;*.jpeg\0BMP\0*.bmp\0")
     } else {
         o.Flags |= OFN_FILEMUSTEXIST;
-        wide("图片\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0")
+        wide(open_filter)
     };
     o.lpstrFilter = filter.as_ptr();
     let ok = if save {
@@ -1117,6 +1139,27 @@ fn configured_pin_shortcuts_match_only_enabled_bindings() {
         assert!(!cfg.matches_hotkey(cmd, changed | MOD_ALT as isize));
         cfg.0[section]["HotKeyData"] = json!(0);
         assert!(!cfg.matches_hotkey(cmd, changed));
+    }
+}
+
+#[test]
+fn mouse_gesture_settings_round_trip() {
+    let mut cfg = Settings::parse("{}").unwrap();
+    let g = &mut cfg.0["MouseGesture"];
+    assert_eq!(g["Enabled"], false);
+    g["Enabled"] = json!(true);
+    g["Gestures"][0]["Sign"] = json!("上划");
+    g["MatchGlobal"][0]["Valid"] = json!(false);
+    assert_eq!(Settings::parse(&cfg.0.to_string()).unwrap().0, cfg.0);
+    for (field, invalid) in [
+        ("Enabled", 1),
+        ("StartDistance", 0),
+        ("Timeout", 60000),
+        ("Sensitive", 101),
+    ] {
+        let mut bad = cfg.clone();
+        bad.0["MouseGesture"][field] = json!(invalid);
+        assert!(Settings::parse(&bad.0.to_string()).is_err(), "{field}");
     }
 }
 
@@ -1438,6 +1481,13 @@ fn search_settings_page() {
             assert_ne!(IsDlgButtonChecked(h, tab), 0);
             assert_eq!(visible(240) && visible(250), tab == 103);
             assert_eq!(visible(143) && visible(144), tab == 109);
+            assert_eq!(visible(118) && visible(172) && visible(175), tab == 105);
+            if tab == 105 {
+                assert_eq!(IsDlgButtonChecked(h, 118), 0);
+                SendDlgItemMessageW(h, 118, BM_CLICK, 0, 0);
+                assert!(save_tool_controls(h, &mut cfg));
+                assert_eq!(cfg.0["MouseGesture"]["Enabled"], true);
+            }
             assert!(GetDlgItem(h, 145).is_null());
             if tab == 103 {
                 let click = |id| SendDlgItemMessageW(h, id, BM_CLICK, 0, 0);

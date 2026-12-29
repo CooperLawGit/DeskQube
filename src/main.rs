@@ -246,8 +246,12 @@ impl App {
         } else {
             0
         };
-        if !mouse::enable(self.owner, key) {
-            warn("无法启用鼠标框选")
+        if !mouse::enable(
+            self.owner,
+            key,
+            self.cfg.0["MouseGesture"]["Enabled"] == true,
+        ) {
+            warn("无法启用鼠标监听，请检查鼠标选框和手势设置。")
         }
     }
     unsafe fn apply(&mut self, old: Option<&Settings>) {
@@ -903,6 +907,10 @@ fn color_text(rgb: u32, format: u64) -> String {
     }
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    if m == mouse::gestures::DONE {
+        mouse::gestures::dispatch(h);
+        return 0;
+    }
     if m == mouse::REFRESH {
         mouse::refresh();
         return 0;
@@ -1027,7 +1035,7 @@ unsafe fn run() {
             let mut cfg = APP.with_borrow(|s| s.as_ref().unwrap().cfg.clone());
             release_keys(h);
             memory::shortcut(h, false, false);
-            mouse::enable(h, 0);
+            mouse::enable(h, 0, false);
             if cfg.dialog(h) {
                 APP.with_borrow_mut(|s| {
                     let app = s.as_mut().unwrap();
@@ -1079,7 +1087,7 @@ unsafe fn run() {
         DispatchMessageW(&msg);
     }
     memory::shortcut(h, false, false);
-    mouse::enable(h, 0);
+    mouse::enable(h, 0, false);
     release_keys(h);
     WTSUnRegisterSessionNotification(h);
     if let Some(mut app) = APP.take() {
