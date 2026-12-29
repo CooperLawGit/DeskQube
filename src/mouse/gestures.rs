@@ -336,6 +336,28 @@ pub(super) struct Stroke {
     extent: (Point, Point),
 }
 
+// A delayed action only needs the release location, not the entire sampled trace.
+struct Release {
+    target: HWND,
+    point: Point,
+    tolerance: i32,
+}
+
+impl Release {
+    fn can_click(&self, p: Point, target: Option<HWND>) -> bool {
+        target == Some(self.target) && distance(self.point, p) < self.tolerance
+    }
+    unsafe fn at_cursor(&self) -> bool {
+        // SendInput uses the current cursor, which can change while an action is queued.
+        let mut pt = zeroed();
+        if GetCursorPos(&mut pt) == 0 {
+            return false;
+        }
+        let p = (pt.x, pt.y);
+        self.can_click(p, target_at(p))
+    }
+}
+
 impl Stroke {
     pub fn new(p: Point, time: u32, target: HWND, g: &Value) -> Self {
         StrokeSettings::new(g).start(p, time, target)
@@ -374,6 +396,13 @@ impl Stroke {
     }
     pub fn click(&self) -> bool {
         !self.cancelled && !self.moved
+    }
+    fn release(&self) -> Release {
+        Release {
+            target: self.target,
+            point: self.trace.last().copied().unwrap_or(self.start),
+            tolerance: self.settings.step.clamp(4, 10),
+        }
     }
     fn path(&self) -> Option<String> {
         if !self.moved || self.cancelled {
@@ -479,7 +508,7 @@ pub(super) unsafe fn unmodified() -> bool {
     .into_iter()
     .all(|vk| GetAsyncKeyState(vk as i32) >= 0)
 }
-pub(super) use actions::{cancel, click};
+pub(super) use actions::cancel;
 pub(crate) const DONE: u32 = WM_APP + 22;
 thread_local! {pub(crate) static NEW_PATH:RefCell<Option<String>>=const{RefCell::new(None)};}
 
@@ -546,18 +575,26 @@ impl Tip {
 }
 
 pub(crate) unsafe fn dispatch(owner: HWND) {
-    let Some(stroke) = GESTURE.with(|g| g.try_borrow_mut().ok()?.done.take()) else {
+    let Some(stroke) = GESTURE.with(|g| {
+        let mut g = g.try_borrow_mut().ok()?;
+        if g.owner != owner {
+            return None;
+        }
+        g.done.take()
+    }) else {
         return;
     };
     let target = stroke.target;
     if target != GetForegroundWindow() || !unmodified() {
         return;
     }
-    cancel(owner);
     let path = stroke.path().unwrap_or_default();
     let result = APP.with(|a| {
         let app = a.try_borrow().ok()?;
         let app = app.as_ref().filter(|a| a.can_draw() && a.owner == owner)?;
+        if stroke.click() {
+            return Some((None, false, true, None));
+        }
         let g = &app.cfg.0["MouseGesture"];
         let exe = if g["MatchCustom"].as_array()?.is_empty() {
             String::new()
@@ -609,8 +646,8 @@ pub(crate) unsafe fn dispatch(owner: HWND) {
         });
     }
     if let Some(steps) = steps {
-        actions::run(owner, target, steps.into_iter());
-    } else if restore {
-        click("right");
+        actions::run(owner, stroke.release(), steps.into_iter());
+    } else if restore && stroke.release().at_cursor() {
+        actions::click("right");
     }
 }

@@ -175,6 +175,19 @@ fn chord_inputs(key: u32) -> Vec<INPUT> {
     }
     inputs
 }
+#[cfg(test)]
+thread_local! { pub(super) static SENT: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) }; }
+#[cfg(test)]
+unsafe fn send(inputs: &[INPUT]) -> bool {
+    SENT.with_borrow_mut(|sent| {
+        for input in inputs {
+            assert_eq!(input.r#type, INPUT_MOUSE);
+            sent.push(input.Anonymous.mi.dwFlags);
+        }
+    });
+    true
+}
+#[cfg(not(test))]
 unsafe fn send(inputs: &[INPUT]) -> bool {
     let n = inputs.len();
     let sent = SendInput(n as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) as usize;
@@ -188,7 +201,7 @@ unsafe fn send(inputs: &[INPUT]) -> bool {
     }
     sent == n
 }
-pub(crate) unsafe fn click(button: &str) -> bool {
+pub(super) unsafe fn click(button: &str) -> bool {
     let flags = match button {
         "left" => [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP],
         "middle" => [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP],
@@ -202,26 +215,33 @@ pub(crate) unsafe fn click(button: &str) -> bool {
     }))
 }
 
-type Sequence = (HWND, std::vec::IntoIter<Step>);
+type Sequence = (Release, std::vec::IntoIter<Step>);
 thread_local! {static WAITING:RefCell<Option<Sequence>>=const{RefCell::new(None)};}
 pub(crate) unsafe fn cancel(owner: HWND) {
-    KillTimer(owner, 19);
-    WAITING.take();
+    if WAITING.take().is_some() {
+        KillTimer(owner, 19);
+    }
 }
 unsafe extern "system" fn resume(h: HWND, _: u32, _: usize, _: u32) {
     KillTimer(h, 19);
-    if let Some((target, steps)) = WAITING.take() {
-        run(h, target, steps)
+    if let Some((release, steps)) = WAITING.take() {
+        run(h, release, steps)
     }
 }
-pub(super) unsafe fn run(owner: HWND, target: HWND, mut steps: std::vec::IntoIter<Step>) {
+pub(super) unsafe fn run(owner: HWND, release: Release, mut steps: std::vec::IntoIter<Step>) {
+    let target = release.target;
     while let Some(step) = steps.next() {
         if GetForegroundWindow() != target || !unmodified() {
             return;
         }
         let ok = match step {
             Step::Keys(key) => send(&chord_inputs(key)),
-            Step::Click(button) => click(&button),
+            Step::Click(button) => {
+                if !release.at_cursor() {
+                    return;
+                }
+                click(&button)
+            }
             Step::Clipboard(text) => bitmap::text(owner, &text),
             Step::Execute(path, args) => {
                 ShellExecuteW(
@@ -236,7 +256,7 @@ pub(super) unsafe fn run(owner: HWND, target: HWND, mut steps: std::vec::IntoIte
             }
             Step::Delay(ms) => {
                 if SetTimer(owner, 19, ms, Some(resume)) != 0 {
-                    WAITING.set(Some((target, steps)));
+                    WAITING.set(Some((release, steps)));
                     return;
                 }
                 false
@@ -324,6 +344,39 @@ pub(super) unsafe fn run(owner: HWND, target: HWND, mut steps: std::vec::IntoIte
             warn("手势动作执行失败，请检查目标窗口、程序路径或相应功能是否开启。");
             return;
         }
+    }
+}
+
+#[test]
+fn delayed_click_must_not_follow_the_cursor_to_another_window() {
+    unsafe {
+        assert!(register_class());
+        let other = popup(Area(0, 0, 1, 1), false, 0).unwrap();
+        let mut stroke = Stroke::new((0, 0), 0, other, &defaults());
+        stroke.update((75, 0), 1);
+        assert!(!stroke.release().at_cursor());
+        DestroyWindow(other);
+    }
+}
+
+#[test]
+fn new_right_press_cancels_delayed_actions() {
+    unsafe {
+        assert!(register_class());
+        let owner = popup(Area(0, 0, 1, 1), false, 0).unwrap();
+        let mut g = Gesture {
+            owner,
+            ..Gesture::default()
+        };
+        let steps = vec![Step::Click("left".into())].into_iter();
+        let release = Stroke::new((0, 0), 0, owner, &defaults()).release();
+        WAITING.set(Some((release, steps)));
+        g.right_button(WM_RBUTTONDOWN, (0, 0), 100);
+        assert!(
+            WAITING.take().is_none(),
+            "old actions could dismiss the next menu"
+        );
+        DestroyWindow(owner);
     }
 }
 

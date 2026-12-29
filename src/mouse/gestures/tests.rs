@@ -1,6 +1,135 @@
 use super::*;
 
 #[test]
+fn native_menus_and_captures_keep_mouse_input() {
+    let mut gui: GUITHREADINFO = unsafe { zeroed() };
+    assert!(!busy(&gui));
+    for flag in [
+        GUI_INMENUMODE,
+        GUI_POPUPMENUMODE,
+        GUI_SYSTEMMENUMODE,
+        GUI_INMOVESIZE,
+    ] {
+        gui.flags = flag | GUI_CARETBLINKING;
+        assert!(busy(&gui));
+    }
+    gui.flags = GUI_CARETBLINKING;
+    assert!(!busy(&gui));
+    gui.hwndCapture = std::ptr::dangling_mut();
+    assert!(busy(&gui));
+    gui.hwndCapture = null_mut();
+    gui.hwndMenuOwner = std::ptr::dangling_mut();
+    assert!(busy(&gui));
+}
+
+#[test]
+#[ignore = "reads the foreground window, records input instead of sending it"]
+fn right_click_does_not_refresh_the_overlay_or_run_inside_the_hook() {
+    unsafe {
+        assert!(register_class());
+        let h = popup(Area(0, 0, 1, 1), false, 0).unwrap();
+        let p = cursor();
+        let target = GetForegroundWindow();
+        assert!(!target.is_null() && unmodified());
+        let mut app = App {
+            owner: h,
+            ..App::default()
+        };
+        app.cfg.0["MouseGesture"]["Enabled"] = true.into();
+        APP.set(Some(app));
+        let mut msg = zeroed();
+        let next = |msg: &mut MSG, id| PeekMessageW(msg, h, id, id, PM_REMOVE) != 0;
+        for i in 0..3 {
+            GESTURE.with_borrow_mut(|g| {
+                g.owner = h;
+                assert!(g.right_button(WM_RBUTTONDOWN, p, 100));
+                assert!(!g.right_button(WM_MOUSEMOVE, (p.0 + 2, p.1 - 1), 110));
+                assert!(g.right_button(WM_RBUTTONUP, p, 120));
+                assert!(!g.right_button(WM_RBUTTONUP, p, 121));
+            });
+            assert!(
+                actions::SENT.take().is_empty(),
+                "click was re-injected inside the physical release hook"
+            );
+            assert!(
+                !next(&mut msg, REFRESH),
+                "ordinary click requested an overlay redraw"
+            );
+            assert!(next(&mut msg, DONE));
+            if i == 2 {
+                GESTURE.with_borrow_mut(|g| {
+                    g.right_button(WM_LBUTTONDOWN, p, 121);
+                });
+            }
+            DispatchMessageW(&msg);
+            dispatch(h);
+            let sent = actions::SENT.take();
+            if i == 2 {
+                assert!(
+                    sent.is_empty(),
+                    "a later button press invalidated the pending click"
+                );
+            } else {
+                assert_eq!(sent, [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
+            }
+            assert!(!next(&mut msg, DONE));
+            assert_eq!(GetForegroundWindow(), target);
+        }
+        KillTimer(h, 3);
+        GESTURE.take();
+        APP.take();
+        DestroyWindow(h);
+    }
+}
+
+#[test]
+fn an_ordinary_click_needs_no_overlay_work() {
+    unsafe {
+        assert!(register_class());
+        let owner = popup(Area(0, 0, 1, 1), false, 0).unwrap();
+        let mut g = Gesture {
+            owner,
+            ..Gesture::default()
+        };
+        let mut click = stroke();
+        click.target = GetForegroundWindow();
+        g.stroke = Some(click);
+        assert!(!g.right_button(WM_MOUSEMOVE, (2, 1), 10));
+        assert!(!g.dirty, "jitter should not touch the gesture window");
+        assert!(g.right_button(WM_RBUTTONUP, (3, 2), 15));
+        let mut msg = zeroed();
+        assert_eq!(
+            PeekMessageW(&mut msg, owner, REFRESH, REFRESH, PM_REMOVE),
+            0
+        );
+        assert_ne!(PeekMessageW(&mut msg, owner, DONE, DONE, PM_REMOVE), 0);
+        assert!(g.done.as_ref().is_some_and(Stroke::click));
+        assert!(actions::SENT.take().is_empty());
+        assert!(!g.right_button(WM_RBUTTONUP, (3, 2), 16));
+        assert_eq!(PeekMessageW(&mut msg, owner, DONE, DONE, PM_REMOVE), 0);
+        assert!(!g.right_button(WM_LBUTTONDOWN, (3, 2), 17));
+        assert!(g.done.is_none());
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
+fn replay_stays_near_the_release_and_in_the_original_window() {
+    let mut s = stroke();
+    let window = std::ptr::dangling_mut();
+    s.target = window;
+    assert!(s.release().can_click((0, 0), Some(window)));
+    assert!(!s.release().can_click((0, 0), None));
+    assert!(!s.release().can_click((0, 0), Some(null_mut())));
+    assert!(!s.release().can_click((80, 60), Some(window)));
+    s.update((2, 1), 3);
+    assert!(s.release().can_click((3, 2), Some(window)));
+    s.update((60, 100), 4);
+    assert!(s.release().can_click((60, 101), Some(window)));
+    assert!(!s.release().can_click((0, 0), Some(window)));
+}
+
+#[test]
 #[ignore = "requires a foreground app; only dispatches to the hidden test window"]
 fn release_dispatches_once_to_the_owner() {
     unsafe {

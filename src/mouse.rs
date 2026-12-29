@@ -24,6 +24,29 @@ thread_local! {static GESTURE:RefCell<Gesture>=RefCell::default();}
 fn distance(a: Point, b: Point) -> i32 {
     (a.0 - b.0).abs().max((a.1 - b.1).abs())
 }
+
+fn busy(gui: &GUITHREADINFO) -> bool {
+    gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE) != 0
+        || !gui.hwndCapture.is_null()
+        || !gui.hwndMenuOwner.is_null()
+}
+
+// Leave native menu loops, drag operations and captured input entirely to the application.
+unsafe fn target_at(p: Point) -> Option<HWND> {
+    let mut gui: GUITHREADINFO = zeroed();
+    gui.cbSize = size_of::<GUITHREADINFO>() as u32;
+    if GetGUIThreadInfo(0, &mut gui) == 0 || busy(&gui) || gui.hwndActive.is_null() {
+        return None;
+    }
+    let target = gui.hwndActive;
+    let mut pid = 0;
+    GetWindowThreadProcessId(target, &mut pid);
+    (pid != 0
+        && pid != std::process::id()
+        && GetAncestor(WindowFromPoint(POINT { x: p.0, y: p.1 }), GA_ROOT) == target)
+        .then_some(target)
+}
+
 impl Gesture {
     fn refresh(&mut self) {
         if !self.dirty {
@@ -68,34 +91,34 @@ impl Gesture {
         true
     }
     unsafe fn right_button(&mut self, m: u32, p: Point, time: u32) -> bool {
+        let interrupt = matches!(
+            m,
+            WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+        );
+        if m == WM_RBUTTONDOWN || interrupt {
+            self.done = None;
+            gestures::cancel(self.owner);
+        }
         if m == WM_RBUTTONDOWN {
             self.stroke = None;
             if self.drawing || !gestures::unmodified() {
                 return false;
             }
-            let target = GetForegroundWindow();
-            let mut pid = 0;
-            GetWindowThreadProcessId(target, &mut pid);
-            if pid == 0
-                || pid == std::process::id()
-                || GetAncestor(WindowFromPoint(POINT { x: p.0, y: p.1 }), GA_ROOT) != target
-            {
+            let Some(target) = target_at(p) else {
                 return false;
-            }
+            };
             self.stroke = APP.with(|app| {
                 let app = app.try_borrow().ok()?;
                 let app = app.as_ref().filter(|a| a.can_draw())?;
-                if SetTimer(self.owner, 3, 16, Some(tick)) == 0 {
-                    return None;
-                }
                 Some(Stroke::new(p, time, target, &app.cfg.0["MouseGesture"]))
             });
             if self.stroke.is_some() {
-                self.tip = None;
-                self.fade = None;
+                if self.fade.take().is_some() {
+                    self.tip = None;
+                    self.refresh();
+                }
                 self.start = p;
                 self.end = p;
-                self.dirty = true;
                 return true;
             }
         } else if let Some(s) = &mut self.stroke {
@@ -103,31 +126,31 @@ impl Gesture {
                 WM_RBUTTONUP => {
                     let mut s = self.stroke.take().unwrap();
                     s.update(p, time);
-                    self.dirty = false;
-                    self.refresh();
+                    if s.moved {
+                        self.dirty = false;
+                        self.refresh();
+                    }
+                    // Queue the click as well. SendInput must run after the physical UP hook returns.
                     if s.target == GetForegroundWindow()
                         && gestures::unmodified()
-                        && APP.with(|a| {
-                            a.try_borrow()
-                                .is_ok_and(|a| a.as_ref().is_some_and(App::can_draw))
-                        })
+                        && !s.cancelled
+                        && PostMessageW(self.owner, gestures::DONE, 0, 0) != 0
                     {
-                        if s.click() {
-                            gestures::click("right");
-                        } else if !s.cancelled
-                            && PostMessageW(self.owner, gestures::DONE, 0, 0) != 0
-                        {
-                            self.done = Some(s);
-                        }
+                        self.done = Some(s);
                     }
                     return true;
                 }
-                WM_MOUSEMOVE => s.update(p, time),
-                WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL
-                | WM_MOUSEHWHEEL => s.cancelled = true,
+                WM_MOUSEMOVE => {
+                    let moved = s.moved;
+                    s.update(p, time);
+                    if !moved && s.moved && SetTimer(self.owner, 3, 16, Some(tick)) == 0 {
+                        s.cancelled = true;
+                    }
+                }
+                _ if interrupt => s.cancelled = true,
                 _ => (),
             }
-            self.dirty = true;
+            self.dirty |= s.moved;
         }
         false
     }
@@ -165,6 +188,19 @@ impl Gesture {
             })
             && self.begin(p, time)
     }
+    unsafe fn hide_frame(&self) {
+        if !self.frame.is_null() && IsWindowVisible(self.frame) != 0 {
+            SetWindowPos(
+                self.frame,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
     unsafe fn tick(&mut self) {
         if let Some(s) = &mut self.stroke {
             if s.expired(GetTickCount()) {
@@ -197,9 +233,7 @@ impl Gesture {
             self.tip = None;
             self.fade = None;
             self.dirty = false;
-            if !self.frame.is_null() {
-                ShowWindow(self.frame, SW_HIDE);
-            }
+            self.hide_frame();
         }
         if self.dirty {
             self.dirty = false;
@@ -241,8 +275,8 @@ impl Gesture {
                 );
                 SetLayeredWindowAttributes(self.frame, 0, 255, LWA_COLORKEY | LWA_ALPHA);
                 InvalidateRect(self.frame, null(), 0);
-            } else if !self.frame.is_null() {
-                ShowWindow(self.frame, SW_HIDE);
+            } else {
+                self.hide_frame();
             }
         }
         if self.fade.is_some() && !self.frame.is_null() {

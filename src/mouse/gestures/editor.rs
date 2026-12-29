@@ -150,8 +150,8 @@ impl Editor {
             .enumerate()
             .map(|(i, v)| (v["Path"].as_str().unwrap(), i))
             .collect();
-        let mut rows = Vec::with_capacity(shapes.len());
-        let mut occupied = HashSet::new();
+        let mut rows: Vec<Row> = Vec::with_capacity(shapes.len());
+        let mut occupied = std::collections::HashMap::<&str, usize>::new();
         for (inherited, rules) in [
             (false, own),
             (
@@ -164,8 +164,19 @@ impl Editor {
             }
             for (index, rule) in rules.iter().enumerate() {
                 let path = rule["Path"].as_str().unwrap();
-                if inherited && rule["Valid"] != true || !occupied.insert(path) {
-                    continue;
+                if inherited {
+                    if rule["Valid"] != true {
+                        continue;
+                    }
+                    if let Some(&i) = occupied.get(path) {
+                        if own[i]["Valid"] == false {
+                            rows[i].action =
+                                format!("沿用通用动作 · {}", action_label(&rule["Actions"]));
+                        }
+                        continue;
+                    }
+                } else {
+                    occupied.insert(path, index);
                 }
                 rows.push(Row {
                     index,
@@ -729,9 +740,6 @@ impl Editor {
                 }
                 54 => {
                     self.rules_mut()[row]["Valid"] = json!(self.rules()[row]["Valid"] != true);
-                    self.row_buttons(h);
-                    InvalidateRect(GetDlgItem(h, 50), null(), 0);
-                    return;
                 }
                 _ => self.modify(h, 10, Some(row), self.rules()[row].clone()),
             },

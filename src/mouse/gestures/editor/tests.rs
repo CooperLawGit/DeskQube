@@ -62,6 +62,17 @@ fn gesture_pages_and_editors() {
         assert_eq!(text(h, 52), "设为专用");
         assert_eq!(IsWindowEnabled(GetDlgItem(h, 53)), 0);
         render::preview(h, "gesture-specific");
+        // Disabled overrides still run an enabled global binding unless the group opts out.
+        SendDlgItemMessageW(h, 50, LB_SETCURSEL, 1, 0);
+        click(54);
+        assert_eq!(state.borrow().row(1).unwrap()["Valid"], false);
+        assert!(state.borrow().rows[1].action.contains("通用"));
+        assert!(state.borrow().rows[1].action.contains("Alt+Right"));
+        click(65);
+        assert!(!state.borrow().rows[1].action.contains("通用"));
+        click(65);
+        click(54);
+        assert!(!state.borrow().rows[1].action.contains("通用"));
         {
             let mut editor = state.borrow_mut();
             let mut custom = editor.row(2).unwrap().clone();
