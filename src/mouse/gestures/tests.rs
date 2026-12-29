@@ -1,5 +1,180 @@
 use super::*;
 
+// These cases read real Win32 button state. Wait for a quiet interval before starting a case.
+unsafe fn idle_mouse(require_target: bool) -> (HWND, Point) {
+    let start = Instant::now();
+    loop {
+        let target = GetForegroundWindow();
+        let p = cursor();
+        std::thread::sleep(Duration::from_millis(30));
+        if unmodified()
+            && target == GetForegroundWindow()
+            && (!require_target || (p == cursor() && target_at(p) == Some(target)))
+        {
+            return (target, p);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "no stable unmodified mouse target"
+        );
+    }
+}
+
+#[test]
+fn live_tip_changes_while_the_button_is_held() {
+    unsafe {
+        let mut app = App::default();
+        let g = &mut app.cfg.0["MouseGesture"];
+        g["Enabled"] = true.into();
+        g["DrawTrace"] = false.into();
+        g["AddMode"] = true.into();
+        let mut s = Stroke::new((0, 0), 0, null_mut(), g);
+        APP.set(Some(app));
+        let mut tip = None;
+        let mut advance = |p| {
+            s.update(p, 10);
+            s.preview(&mut tip);
+            assert!(s.bounds().is_none());
+            tip.as_ref().map(|t| t.text.clone())
+        };
+        assert_eq!(advance((1, 2)), None);
+        assert_eq!(advance((0, 10)).as_deref(), Some("未识别手势"));
+        assert_eq!(advance((0, 70)).as_deref(), Some("向下翻页"));
+        assert_eq!(advance((75, 70)).as_deref(), Some("关闭标签"));
+        assert_eq!(advance((75, 0)).as_deref(), Some("未识别手势"));
+        assert!(
+            !s.preview(&mut tip),
+            "unchanged shape should not repaint the label"
+        );
+        assert!(NEW_PATH.take().is_none() && actions::SENT.take().is_empty());
+        s.cancelled = true;
+        assert!(s.preview(&mut tip) && tip.is_none());
+        APP.take();
+    }
+}
+
+#[test]
+fn live_tip_obeys_result_setting_and_software_overrides() {
+    unsafe {
+        let mut app = App::default();
+        let cfg = &mut app.cfg.0["MouseGesture"];
+        cfg["DrawResult"] = false.into();
+        cfg["MatchCustom"] = json!([{"Name":"编辑器","Match":["edit.exe"],"IgnoreGlobal":false,"List":[
+            {"Valid":true,"Path":"R","Name":"复制","Actions":[["SendKeys","Ctrl+C"]]}
+        ]}]);
+        let mut s = Stroke::new((0, 0), 0, null_mut(), cfg);
+        s.exe = Some("EDIT.EXE".into());
+        APP.set(Some(app));
+        s.update((50, 0), 1);
+        let mut tip = None;
+        assert!(!s.preview(&mut tip) && tip.is_none() && s.bounds().is_some());
+        APP.with_borrow_mut(|a| {
+            a.as_mut().unwrap().cfg.0["MouseGesture"]["DrawResult"] = true.into()
+        });
+        assert!(s.preview(&mut tip) && tip.as_ref().unwrap().pending());
+        assert!(s.preview(&mut tip));
+        assert_eq!(tip.as_ref().unwrap().text, "复制");
+        s.update((-24, 0), 2);
+        assert!(s.preview(&mut tip));
+        assert_eq!(tip.as_ref().unwrap().text, "到开头");
+        s.update((-24, 80), 3);
+        assert!(s.preview(&mut tip));
+        assert_eq!(tip.unwrap().text, "未识别手势");
+        assert!(actions::SENT.take().is_empty());
+        APP.take();
+    }
+}
+
+#[test]
+#[ignore = "briefly shows the two nonactivating gesture windows, sends no system input"]
+fn live_tip_and_trace_paint_together_then_fade_or_cancel() {
+    unsafe {
+        assert!(register_class());
+        let owner = popup(Area(0, 0, 1, 1), false, 0).unwrap();
+        let (target, _) = idle_mouse(true);
+        let mut app = App {
+            owner,
+            ..App::default()
+        };
+        let cfg = &mut app.cfg.0["MouseGesture"];
+        cfg["Enabled"] = true.into();
+        cfg["MatchGlobal"] = json!([{"Valid":true,"Path":"DR","Name":"测试动作","Actions":[["Internal","Settings"]]}]);
+        APP.set(Some(app));
+        let start = || {
+            let s = APP.with_borrow(|a| {
+                Stroke::new(
+                    (40, 40),
+                    GetTickCount(),
+                    target,
+                    &a.as_ref().unwrap().cfg.0["MouseGesture"],
+                )
+            });
+            GESTURE.with_borrow_mut(|g| {
+                g.owner = owner;
+                g.gestures = true;
+                g.stroke = Some(s);
+                g.right_button(WM_MOUSEMOVE, (40, 120), GetTickCount());
+            });
+            refresh();
+        };
+        let mut msg = zeroed();
+        let take = |m, id| PeekMessageW(m, owner, id, id, PM_REMOVE) != 0;
+        start();
+        let (trace, tip) = GESTURE.with_borrow(|g| {
+            assert_eq!(g.tip.as_ref().unwrap().text, "未识别手势");
+            assert!(g.dirty && g.fade.is_none());
+            (g.frame, g.tip_frame)
+        });
+        assert_ne!(trace, tip);
+        for h in [trace, tip] {
+            assert_ne!(IsWindowVisible(h), 0);
+            let mask = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+            assert_eq!(GetWindowLongW(h, GWL_EXSTYLE) as u32 & mask, mask);
+            let Area(_, _, w, height) = rect(h);
+            let bmp = Bitmap::from_pixels(w, &vec![0; (w * height) as usize]).unwrap();
+            assert!(super::super::paint(h, bmp.dc));
+            assert!(bmp.pixels().unwrap().iter().any(|&px| px != 0));
+        }
+        refresh();
+        GESTURE.with_borrow_mut(|g| {
+            assert_eq!(g.tip.as_ref().unwrap().text, "未绑定动作");
+            g.right_button(WM_MOUSEMOVE, (100, 120), GetTickCount());
+        });
+        refresh();
+        assert!(!take(&mut msg, OPEN) && !take(&mut msg, DONE));
+        GESTURE.with_borrow_mut(|g| {
+            assert_eq!(g.tip.as_ref().unwrap().text, "测试动作");
+            assert!(g.right_button(WM_RBUTTONUP, (100, 120), GetTickCount()));
+        });
+        assert!(take(&mut msg, DONE));
+        DispatchMessageW(&msg);
+        refresh();
+        assert!(take(&mut msg, OPEN) && !take(&mut msg, OPEN));
+        assert_eq!(IsWindowVisible(trace), 0);
+        assert_ne!(IsWindowVisible(tip), 0);
+        GESTURE.with_borrow_mut(|g| {
+            assert_eq!(g.tip.as_ref().unwrap().text, "测试动作");
+            assert!(g.fade.is_some());
+            g.fade = Some(Instant::now() - Duration::from_secs(2));
+        });
+        refresh();
+        assert_eq!(IsWindowVisible(tip), 0);
+        start();
+        GESTURE.with_borrow_mut(|g| {
+            g.stroke.as_mut().unwrap().time = GetTickCount().wrapping_sub(2000)
+        });
+        refresh();
+        assert_eq!(IsWindowVisible(trace), 0);
+        assert_eq!(IsWindowVisible(tip), 0);
+        assert_eq!(target, GetForegroundWindow());
+        assert!(enable(owner, 0, false));
+        assert_eq!(IsWindow(trace) | IsWindow(tip), 0);
+        APP.take();
+        GESTURE.take();
+        DestroyWindow(owner);
+    }
+}
+
 #[test]
 fn native_menus_and_captures_keep_mouse_input() {
     let mut gui: GUITHREADINFO = unsafe { zeroed() };
@@ -28,9 +203,7 @@ fn right_click_does_not_refresh_the_overlay_or_run_inside_the_hook() {
     unsafe {
         assert!(register_class());
         let h = popup(Area(0, 0, 1, 1), false, 0).unwrap();
-        let p = cursor();
-        let target = GetForegroundWindow();
-        assert!(!target.is_null() && unmodified());
+        let (target, p) = idle_mouse(true);
         let mut app = App {
             owner: h,
             ..App::default()
@@ -92,7 +265,7 @@ fn an_ordinary_click_needs_no_overlay_work() {
             ..Gesture::default()
         };
         let mut click = stroke();
-        click.target = GetForegroundWindow();
+        click.target = idle_mouse(false).0;
         g.stroke = Some(click);
         assert!(!g.right_button(WM_MOUSEMOVE, (2, 1), 10));
         assert!(!g.dirty, "jitter should not touch the gesture window");

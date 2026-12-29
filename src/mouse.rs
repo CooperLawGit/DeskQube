@@ -15,6 +15,7 @@ struct Gesture {
     end: Point,
     fade: Option<Instant>,
     frame: HWND,
+    tip_frame: HWND,
     owner: HWND,
     hook: HHOOK,
     dirty: bool,
@@ -100,7 +101,10 @@ impl Gesture {
             gestures::cancel(self.owner);
         }
         if m == WM_RBUTTONDOWN {
-            self.stroke = None;
+            if self.stroke.take().is_some() {
+                self.tip = None;
+                self.refresh();
+            }
             if self.drawing || !gestures::unmodified() {
                 return false;
             }
@@ -126,10 +130,7 @@ impl Gesture {
                 WM_RBUTTONUP => {
                     let mut s = self.stroke.take().unwrap();
                     s.update(p, time);
-                    if s.moved {
-                        self.dirty = false;
-                        self.refresh();
-                    }
+                    let moved = s.moved;
                     // Queue the click as well. SendInput must run after the physical UP hook returns.
                     if s.target == GetForegroundWindow()
                         && gestures::unmodified()
@@ -138,13 +139,22 @@ impl Gesture {
                     {
                         self.done = Some(s);
                     }
+                    if moved {
+                        self.tip = None;
+                        self.dirty = false;
+                        self.refresh();
+                    }
                     return true;
                 }
                 WM_MOUSEMOVE => {
                     let moved = s.moved;
                     s.update(p, time);
-                    if !moved && s.moved && SetTimer(self.owner, 3, 16, Some(tick)) == 0 {
-                        s.cancelled = true;
+                    if !moved && s.moved {
+                        if SetTimer(self.owner, 3, 16, Some(tick)) == 0 {
+                            s.cancelled = true;
+                        }
+                        self.refresh();
+                        return false;
                     }
                 }
                 _ if interrupt => s.cancelled = true,
@@ -188,10 +198,29 @@ impl Gesture {
             })
             && self.begin(p, time)
     }
-    unsafe fn hide_frame(&self) {
-        if !self.frame.is_null() && IsWindowVisible(self.frame) != 0 {
+    unsafe fn render_frame(frame: &mut HWND, area: Option<Area>) {
+        if let Some(Area(x, y, w, h)) = area {
+            if frame.is_null() {
+                let Some(handle) = popup(
+                    Area(0, 0, 1, 1),
+                    true,
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                ) else {
+                    return;
+                };
+                *frame = handle;
+            }
+            let flags = if IsWindowVisible(*frame) != 0 {
+                SWP_NOZORDER
+            } else {
+                SWP_SHOWWINDOW
+            };
+            SetWindowPos(*frame, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | flags);
+            SetLayeredWindowAttributes(*frame, 0, 255, LWA_COLORKEY | LWA_ALPHA);
+            InvalidateRect(*frame, null(), 0);
+        } else if !frame.is_null() && IsWindowVisible(*frame) != 0 {
             SetWindowPos(
-                self.frame,
+                *frame,
                 null_mut(),
                 0,
                 0,
@@ -203,7 +232,10 @@ impl Gesture {
     }
     unsafe fn tick(&mut self) {
         if let Some(s) = &mut self.stroke {
-            if s.expired(GetTickCount()) {
+            if s.cancelled
+                || s.expired(GetTickCount())
+                || (s.moved && s.target != GetForegroundWindow())
+            {
                 s.cancelled |= s.moved;
                 self.dirty = true;
                 KillTimer(self.owner, 3);
@@ -232,56 +264,43 @@ impl Gesture {
         if age >= 1050 {
             self.tip = None;
             self.fade = None;
-            self.dirty = false;
-            self.hide_frame();
+            self.dirty = true;
         }
         if self.dirty {
             self.dirty = false;
             let a = self.start;
             let b = self.end;
-            let area = if let Some(s) = &self.stroke {
-                s.bounds()
-            } else if let Some(tip) = &self.tip {
-                Some(tip.area)
+            let (area, update_tip) = if let Some(s) = &mut self.stroke {
+                let changed = s.preview(&mut self.tip);
+                self.dirty = self.tip.as_ref().is_some_and(gestures::Tip::pending);
+                (s.bounds(), changed)
             } else {
-                (distance(a, b) >= 6).then(|| {
-                    Area(
-                        a.0.min(b.0),
-                        a.1.min(b.1),
-                        (a.0 - b.0).abs().max(4),
-                        (a.1 - b.1).abs().max(4),
-                    )
-                })
+                let selection = (self.tip.is_none()
+                    && (self.drawing || self.fade.is_some())
+                    && distance(a, b) >= 6)
+                    .then(|| {
+                        Area(
+                            a.0.min(b.0),
+                            a.1.min(b.1),
+                            (a.0 - b.0).abs().max(4),
+                            (a.1 - b.1).abs().max(4),
+                        )
+                    });
+                (selection, true)
             };
-            if let Some(Area(x, y, w, h)) = area {
-                if self.frame.is_null() {
-                    let Some(h) = popup(
-                        Area(0, 0, 1, 1),
-                        true,
-                        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-                    ) else {
-                        return;
-                    };
-                    self.frame = h;
-                }
-                SetWindowPos(
-                    self.frame,
-                    HWND_TOPMOST,
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                SetLayeredWindowAttributes(self.frame, 0, 255, LWA_COLORKEY | LWA_ALPHA);
-                InvalidateRect(self.frame, null(), 0);
-            } else {
-                self.hide_frame();
+            Self::render_frame(&mut self.frame, area);
+            if update_tip || self.tip.is_none() {
+                Self::render_frame(&mut self.tip_frame, self.tip.as_ref().map(|t| t.area));
             }
         }
-        if self.fade.is_some() && !self.frame.is_null() {
+        let fading = if self.tip.is_some() {
+            self.tip_frame
+        } else {
+            self.frame
+        };
+        if self.fade.is_some() && !fading.is_null() {
             SetLayeredWindowAttributes(
-                self.frame,
+                fading,
                 0,
                 (255 * (1050 - age) / 1050) as u8,
                 LWA_COLORKEY | LWA_ALPHA,
@@ -298,11 +317,13 @@ pub unsafe fn refresh() {
         if let Ok(mut g) = g.try_borrow_mut() {
             let redraw = g.dirty;
             g.tick();
-            let frame = g.frame;
+            let frames = [g.frame, g.tip_frame];
             drop(g);
             // WM_PAINT must be able to borrow the gesture during a burst of moves.
-            if redraw && !frame.is_null() {
-                UpdateWindow(frame);
+            for frame in frames {
+                if redraw && !frame.is_null() {
+                    UpdateWindow(frame);
+                }
             }
         }
     });
@@ -338,18 +359,20 @@ unsafe extern "system" fn hook(n: i32, w: usize, l: isize) -> isize {
 pub unsafe fn paint(h: HWND, dc: HDC) -> bool {
     GESTURE.with(|g| {
         let Ok(g) = g.try_borrow() else { return false };
-        if g.frame != h {
+        if g.frame != h && g.tip_frame != h {
             return false;
         }
-        let Area(x, y, w, h) = rect(h);
-        PatBlt(dc, 0, 0, w, h, BLACKNESS);
-        if let Some(s) = &g.stroke {
+        let Area(x, y, w, height) = rect(h);
+        PatBlt(dc, 0, 0, w, height, BLACKNESS);
+        if h == g.tip_frame {
+            if let Some(tip) = &g.tip {
+                tip.paint(h, dc, w, height);
+            }
+        } else if let Some(s) = &g.stroke {
             s.paint(dc, x, y);
-        } else if let Some(tip) = &g.tip {
-            tip.paint(g.frame, dc, w, h);
         } else {
             for d in 0..3 {
-                outline(dc, Area(d, d, w - 2 * d, h - 2 * d), g.color);
+                outline(dc, Area(d, d, w - 2 * d, height - 2 * d), g.color);
             }
         }
         true
@@ -372,8 +395,10 @@ pub unsafe fn enable(owner: HWND, key: u32, gestures: bool) -> bool {
             UnhookWindowsHookEx(g.hook);
         }
         KillTimer(owner, 3);
-        if !g.frame.is_null() {
-            DestroyWindow(g.frame);
+        for frame in [g.frame, g.tip_frame] {
+            if !frame.is_null() {
+                DestroyWindow(frame);
+            }
         }
         *g = Gesture {
             owner,

@@ -250,7 +250,7 @@ fn find_turn(a: Point, mid: &[Point], b: Point, turn: i32) -> Option<usize> {
     bend.or(reversal.filter(|_| backtrack >= min_leg))
 }
 
-// Fit a polyline on release. Only sustained bends should become extra directions.
+// Fit the same polyline for live feedback and release.
 fn recognize(start: Point, points: &[Point], end: Point, step: i32, turn: i32) -> Option<String> {
     let mut path = String::new();
     let mut segments = vec![(start, points, end)];
@@ -314,6 +314,7 @@ impl StrokeSettings {
     fn start(self, p: Point, time: u32, target: HWND) -> Stroke {
         Stroke {
             target,
+            exe: None,
             settings: self,
             start: p,
             time,
@@ -327,6 +328,7 @@ impl StrokeSettings {
 
 pub(super) struct Stroke {
     pub target: HWND,
+    exe: Option<String>,
     settings: StrokeSettings,
     start: Point,
     time: u32,
@@ -410,6 +412,69 @@ impl Stroke {
         }
         let (&end, mid) = self.trace.split_last()?;
         recognize(self.start, mid, end, self.settings.step, self.settings.turn)
+    }
+    unsafe fn resolve<'a>(
+        &mut self,
+        g: &'a Value,
+        path: Option<&str>,
+    ) -> Option<(Option<&'a Value>, bool, Option<Tip>)> {
+        let key = path.unwrap_or_default();
+        let rule = if key.is_empty() {
+            None
+        } else {
+            if self.exe.is_none() && !g["MatchCustom"].as_array()?.is_empty() {
+                self.exe = Some(actions::executable(self.target)?);
+            }
+            lookup(g, self.exe.as_deref().unwrap_or_default(), key)
+        };
+        let known = rule.is_some()
+            || (!key.is_empty() && g["Gestures"].as_array()?.iter().any(|v| v["Path"] == key));
+        let add = !key.is_empty() && !known && g["AddMode"] == true;
+        let tip = if g["DrawResult"] == true {
+            let (text, ink) = match rule {
+                Some(r) => (r["Name"].as_str()?, self.settings.color),
+                None => (
+                    if known {
+                        "未绑定动作"
+                    } else {
+                        "未识别手势"
+                    },
+                    color(&g["FailColor"]),
+                ),
+            };
+            Tip::new(self.target, path, text.into(), ink, g)
+        } else {
+            None
+        };
+        Some((rule, add, tip))
+    }
+
+    pub unsafe fn preview(&mut self, previous: &mut Option<Tip>) -> bool {
+        if !self.moved || self.cancelled {
+            return previous.take().is_some();
+        }
+        APP.with(|a| {
+            let Ok(app) = a.try_borrow() else {
+                return false;
+            };
+            let Some(app) = app.as_ref().filter(|a| a.can_draw()) else {
+                return previous.take().is_some();
+            };
+            let g = &app.cfg.0["MouseGesture"];
+            if g["DrawResult"] != true {
+                return previous.take().is_some();
+            }
+            // The first frame confirms the drag. Resolve it on the next tick, even if the mouse stops.
+            let path = previous.as_ref().map(|_| self.path().unwrap_or_default());
+            if previous.as_ref().is_some_and(|tip| tip.path == path) {
+                return false;
+            }
+            let Some((_, _, tip)) = self.resolve(g, path.as_deref()) else {
+                return previous.take().is_some();
+            };
+            *previous = tip;
+            true
+        })
     }
     pub fn bounds(&self) -> Option<Area> {
         if !self.moved || self.cancelled || !self.settings.show_trace {
@@ -518,12 +583,22 @@ fn color(value: &Value) -> u32 {
 
 pub(super) struct Tip {
     pub area: Area,
+    path: Option<String>,
     text: String,
     size: i32,
     color: u32,
 }
 impl Tip {
-    unsafe fn new(target: HWND, text: String, color: u32, g: &Value) -> Option<Self> {
+    pub fn pending(&self) -> bool {
+        self.path.is_none()
+    }
+    unsafe fn new(
+        target: HWND,
+        path: Option<&str>,
+        text: String,
+        color: u32,
+        g: &Value,
+    ) -> Option<Self> {
         let size = g["FontSize"].as_i64()? as i32;
         let offset = g["Offset"].as_i64()? as i32;
         let mut info: MONITORINFO = zeroed();
@@ -546,6 +621,7 @@ impl Tip {
         );
         Some(Self {
             area,
+            path: path.map(str::to_owned),
             text,
             size,
             color,
@@ -575,7 +651,7 @@ impl Tip {
 }
 
 pub(crate) unsafe fn dispatch(owner: HWND) {
-    let Some(stroke) = GESTURE.with(|g| {
+    let Some(mut stroke) = GESTURE.with(|g| {
         let mut g = g.try_borrow_mut().ok()?;
         if g.owner != owner {
             return None;
@@ -596,30 +672,7 @@ pub(crate) unsafe fn dispatch(owner: HWND) {
             return Some((None, false, true, None));
         }
         let g = &app.cfg.0["MouseGesture"];
-        let exe = if g["MatchCustom"].as_array()?.is_empty() {
-            String::new()
-        } else {
-            actions::executable(target)?
-        };
-        let rule = lookup(g, &exe, &path);
-        let known = g["Gestures"].as_array()?.iter().any(|v| v["Path"] == path);
-        let add = !path.is_empty() && !known && g["AddMode"] == true;
-        let tip = if !add && g["DrawResult"] == true {
-            let (text, ink) = match rule {
-                Some(r) => (r["Name"].as_str()?, stroke.settings.color),
-                None => (
-                    if known {
-                        "未绑定动作"
-                    } else {
-                        "未识别手势"
-                    },
-                    color(&g["FailColor"]),
-                ),
-            };
-            Tip::new(target, text.into(), ink, g)
-        } else {
-            None
-        };
+        let (rule, add, tip) = stroke.resolve(g, Some(&path))?;
         Some((
             rule.and_then(|r| actions::parse(&r["Actions"])),
             add,
