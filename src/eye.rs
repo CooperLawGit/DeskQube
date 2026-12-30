@@ -1,9 +1,12 @@
 use super::*;
+const CARD_COLOR: u32 = 0x382920;
+
 #[derive(Default)]
 pub struct Eye {
     pub h: HWND,
     until: Option<Instant>,
     background: Option<Image>,
+    text_rect: std::cell::Cell<Option<RECT>>,
     skips: u32,
     automatic: bool,
     locked: bool,
@@ -44,6 +47,45 @@ fn eye_countdown_card() {
         DestroyWindow(h);
     }
 }
+#[test]
+fn countdown_repaints_only_the_card_over_a_picture() {
+    unsafe {
+        assert!(register_class());
+        // USER32 discards invalidations for invisible windows.
+        let h = popup(Area(-30000, -30000, 1280, 720), false, 0).unwrap();
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        let cfg = Settings::default();
+        let mut eye = Eye {
+            h,
+            until: Some(Instant::now() + Duration::from_secs(20)),
+            background: Some(Image::load("assets/quick-search.png").unwrap()),
+            ..Default::default()
+        };
+        let (frame, _) = Bitmap::section(1280, 720, null_mut()).unwrap();
+        eye.paint(frame.dc, &cfg);
+        let first = frame.pixels().unwrap();
+        assert!(first[..1280 * 100].iter().any(|p| p & 0xffffff != 0));
+        ValidateRect(h, null());
+        eye.until = Some(Instant::now() + Duration::from_secs(9));
+        eye.tick(h, &cfg);
+        let mut dirty: RECT = zeroed();
+        assert_ne!(GetUpdateRect(h, &mut dirty, 0), 0);
+        IntersectClipRect(frame.dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        eye.paint(frame.dc, &cfg);
+        let (reference, _) = Bitmap::section(1280, 720, null_mut()).unwrap();
+        eye.paint(reference.dc, &cfg);
+        DestroyWindow(h);
+        assert!(
+            dirty.left > 0 && dirty.top > 0 && dirty.right < 1280 && dirty.bottom < 720,
+            "countdown invalidated {}x{}",
+            dirty.right - dirty.left,
+            dirty.bottom - dirty.top
+        );
+        let updated = frame.pixels().unwrap();
+        assert!(first != updated);
+        assert!(updated == reference.pixels().unwrap());
+    }
+}
 impl Eye {
     pub unsafe fn reset(&mut self, owner: HWND, c: &Settings) {
         KillTimer(owner, 1);
@@ -56,6 +98,7 @@ impl Eye {
             self.h = null_mut()
         }
         self.background = None;
+        self.text_rect.set(None);
         self.until = None;
         if c.enabled(2) && !self.locked {
             SetTimer(owner, 1, (c.seconds(true) * 1000.) as u32, None);
@@ -104,7 +147,8 @@ impl Eye {
                 self.skips = 0;
                 self.reset(owner, c)
             } else {
-                InvalidateRect(self.h, null(), 0);
+                let text = self.text_rect.get();
+                InvalidateRect(self.h, text.as_ref().map_or(null(), std::ptr::from_ref), 0);
             }
         } else {
             self.show(owner, c, true)
@@ -116,8 +160,7 @@ impl Eye {
         }
         self.reset(owner, c)
     }
-    pub unsafe fn paint(&self, dc: HDC, c: &Settings) {
-        let Area(_, _, w, h) = rect(self.h);
+    unsafe fn paint_background(&self, dc: HDC, w: i32, h: i32) {
         PatBlt(dc, 0, 0, w, h, BLACKNESS);
         if let Some(bg) = &self.background {
             let (mut x, mut y) = (0, 0);
@@ -129,6 +172,45 @@ impl Eye {
                 bg.draw(dc, Area((w - a) / 2, (h - b) / 2, a, b));
             }
         }
+    }
+    unsafe fn text_bounds(dc: HDC, text: &str, w: i32, h: i32) -> RECT {
+        let width = (w - 64).clamp(1, 800);
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: 0,
+        };
+        DrawTextW(
+            dc,
+            wide(text).as_ptr(),
+            -1,
+            &mut r,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        let height = (r.bottom + 12).min((h - 56).max(1));
+        RECT {
+            left: (w - width) / 2,
+            top: (h - height) / 2,
+            right: (w + width) / 2,
+            bottom: (h + height) / 2,
+        }
+    }
+    pub unsafe fn paint(&self, dst: HDC, c: &Settings) {
+        let Area(_, _, w, h) = rect(self.h);
+        let mut clip = zeroed();
+        GetClipBox(dst, &mut clip);
+        let text_only = self
+            .text_rect
+            .get()
+            .is_some_and(|r| EqualRect(&r, &clip) != 0);
+        // Compose full repaints offscreen. Timer ticks only replace the opaque text area.
+        let frame = if text_only {
+            None
+        } else {
+            Bitmap::section(w, h, null_mut())
+        };
+        let dc = frame.as_ref().map_or(dst, |(bmp, _)| bmp.dc);
         let left = self.until.map_or(0, |t| {
             t.saturating_duration_since(Instant::now())
                 .as_secs_f64()
@@ -157,39 +239,31 @@ impl Eye {
         );
         let old = SelectObject(dc, font);
         SetTextColor(dc, 0xffffff);
-        SetBkColor(dc, 0x382920);
-        let width = (w - 64).clamp(1, 800);
-        let mut r = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: 0,
+        SetBkColor(dc, CARD_COLOR);
+        let r = if text_only {
+            clip
+        } else {
+            self.paint_background(dc, w, h);
+            let r = Self::text_bounds(dc, &text, w, h);
+            self.text_rect.set(Some(r));
+            let mut card = r;
+            InflateRect(&mut card, 20, 16);
+            panel::block(dc, card, CARD_COLOR, 0x574538, 28);
+            r
         };
-        DrawTextW(
-            dc,
-            wide(&text).as_ptr(),
-            -1,
-            &mut r,
-            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
-        );
-        let height = (r.bottom + 12).min((h - 56).max(1));
-        r = RECT {
-            left: (w - width) / 2,
-            top: (h - height) / 2,
-            right: (w + width) / 2,
-            bottom: (h + height) / 2,
-        };
-        let mut card = r;
-        InflateRect(&mut card, 20, 16);
-        panel::block(dc, card, 0x382920, 0x574538, 28);
         SetBkMode(dc, TRANSPARENT as i32);
-        render::text(
-            dc,
-            &text,
-            r,
-            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_VCENTER,
-        );
+        render::batch(dc, r, Some(CARD_COLOR), || {
+            render::text(
+                dc,
+                &text,
+                r,
+                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_VCENTER,
+            );
+        });
         SelectObject(dc, old);
         DeleteObject(font);
+        if let Some((bmp, _)) = frame {
+            bmp.draw(dst, Area(0, 0, w, h));
+        }
     }
 }
